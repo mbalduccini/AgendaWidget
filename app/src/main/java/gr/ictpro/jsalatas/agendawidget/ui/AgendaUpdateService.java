@@ -154,13 +154,11 @@ MORE CODE RELATED TO REGISTRATION OF OBSERVERS
 public class AgendaUpdateService extends Service {
     final static boolean PERSISTENT_NOTIFICATION = true;
     final static boolean PERSISTENT_NOTIFICATION_IS_SUMMARY = false;
-    final static int TRIGGERED_REMINDERS_CHILD_NOTIFICATION_ID = 0;
     final static int FIRST_EVENT_NOTIFICATION_ID = 1;
     final static int EVENT_NOTIFICATION_ID = 0;
     final static int SUMMARY_NOTIFICATION_ID = 0;
     final static int LEGACY_SUMMARY_NOTIFICATION_ID = -1;
     final static int MAX_STALE_NOTIFICATION_ID_TO_CLEAN = 32;
-    final static long TRIGGERED_REMINDERS_CHILD_SORT_TIME = Long.MAX_VALUE;
     final static long MIN_NOTIFICATION_POST_INTERVAL_MS = 300;
     final static long NOTIFICATION_DIAGNOSTIC_MAX_BYTES = 1024 * 1024;
     final static int RECENT_NOTIFICATION_OPERATIONS_MAX = 80;
@@ -1327,17 +1325,6 @@ public class AgendaUpdateService extends Service {
         }
     }
 
-    public void updateTriggeredRemindersChildNotification(Context appContext, List<NotificationDetails> reminderDetails) {
-        NotificationManagerCompat notificationManager = NotificationManagerCompat.from(appContext);
-        int reminderCount = reminderDetails == null ? 0 : reminderDetails.size();
-        appendNotificationDiagnostic(appContext, "updateTriggeredRemindersChildNotification(): canceling child notification id="
-                + TRIGGERED_REMINDERS_CHILD_NOTIFICATION_ID + "; reminderCount=" + reminderCount);
-        appendNotificationOperation(appContext, "cancel triggered-reminders child; id="
-                + TRIGGERED_REMINDERS_CHILD_NOTIFICATION_ID
-                + "; reminderCount=" + reminderCount);
-        notificationManager.cancel(TRIGGERED_REMINDERS_CHILD_NOTIFICATION_ID);
-    }
-
     public Notification createSummaryNotification(Context appContext,String channel) {
         return createSummaryNotification(appContext, channel, MY_NOTIFICATION_GROUP_ID, new ArrayList<NotificationDetails>(), false);
     }
@@ -1781,7 +1768,6 @@ public class AgendaUpdateService extends Service {
             }
         }
         removeStaleSummaryNotifications(context, newSummarySignatures);
-        updateTriggeredRemindersChildNotification(context, triggeredReminderDetails);
         currentSummarySignatures = newSummarySignatures;
         if (!AgendaUpdateService.PERSISTENT_NOTIFICATION /*|| !AgendaUpdateService.PERSISTENT_NOTIFICATION_IS_SUMMARY*/) {
             boolean hadSummary = previousNotifications.size()>1;

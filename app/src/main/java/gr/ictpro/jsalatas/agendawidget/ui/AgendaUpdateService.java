@@ -44,8 +44,10 @@ import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -161,6 +163,7 @@ public class AgendaUpdateService extends Service {
     final static long TRIGGERED_REMINDERS_CHILD_SORT_TIME = Long.MAX_VALUE;
     final static long MIN_NOTIFICATION_POST_INTERVAL_MS = 300;
     final static long NOTIFICATION_DIAGNOSTIC_MAX_BYTES = 1024 * 1024;
+    final static int RECENT_NOTIFICATION_OPERATIONS_MAX = 80;
     final static long SWIPE_DISMISS_BATCH_WINDOW_MS = 750;
 
     public final static boolean NEW_INTENTS = true;// this CANNOT be false. To switch to false, find a way to re-enable the block under condition "!NEW_INTENTS" that is currently commented out
@@ -219,6 +222,8 @@ public class AgendaUpdateService extends Service {
 
     private Object mainSyncObject = new Object();
     private final Object notificationDiagnosticLogSyncObject = new Object();
+    private final Object recentNotificationOperationsSyncObject = new Object();
+    private final Deque<String> recentNotificationOperations = new ArrayDeque<>();
 
     boolean serviceRunning = false;
     private Timer notificationTimer;
@@ -655,6 +660,7 @@ public class AgendaUpdateService extends Service {
                         }
                     } else if (intent.getAction().equals(ACTION_SWIPE_DISMISS)) {
                         appendNotificationDiagnostic(context, "received swipe dismiss event; intent=" + intent);
+                        appendRecentNotificationOperations(context, "br2 ACTION_SWIPE_DISMISS");
                         appendNotificationSnapshot(context, "br2 ACTION_SWIPE_DISMISS before event lookup");
                         ExtendedCalendarEvent event = eventFromIntent(context, intent);
                         if (event != null) {
@@ -887,10 +893,12 @@ public class AgendaUpdateService extends Service {
             createNotificationChannel(this,SERV_NOTIFICATION_CHANNEL_ID);
             if (PERSISTENT_NOTIFICATION_IS_SUMMARY) {
                 Notification n = createSummaryNotification(this, NOTIFICATION_CHANNEL_ID);
+                appendNotificationOperation(this, "startForeground legacy summary; id=" + LEGACY_SUMMARY_NOTIFICATION_ID);
                 startForeground(LEGACY_SUMMARY_NOTIFICATION_ID, n);
             }
             else {
                 Notification n=createForegroundServiceNotification(this);
+                appendNotificationOperation(this, "startForeground service notification; id=" + SERV_NOTIFICATION_ID);
                 startForeground(SERV_NOTIFICATION_ID,n);
             }
             Log.v("MYCALENDAR","calling startForeground()");
@@ -1096,6 +1104,36 @@ public class AgendaUpdateService extends Service {
         }
     }
 
+    private void appendNotificationOperation(Context context, String operation) {
+        SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US);
+        String entry = dateFormat.format(new Date())
+                + " " + operation
+                + "; thread=" + Thread.currentThread().getName();
+        synchronized (recentNotificationOperationsSyncObject) {
+            recentNotificationOperations.addLast(entry);
+            while (recentNotificationOperations.size() > RECENT_NOTIFICATION_OPERATIONS_MAX) {
+                recentNotificationOperations.removeFirst();
+            }
+        }
+        appendNotificationDiagnostic(context, "notification operation: " + operation);
+    }
+
+    private void appendRecentNotificationOperations(Context context, String reason) {
+        StringBuilder builder = new StringBuilder();
+        builder.append(reason).append(": recent notification operations begin");
+        synchronized (recentNotificationOperationsSyncObject) {
+            if (recentNotificationOperations.isEmpty()) {
+                builder.append("\n  <none>");
+            } else {
+                for (String operation : recentNotificationOperations) {
+                    builder.append("\n  ").append(operation);
+                }
+            }
+        }
+        builder.append("\n").append(reason).append(": recent notification operations end");
+        appendNotificationDiagnostic(context, builder.toString());
+    }
+
     private void appendNotificationSnapshot(Context context, String reason) {
         NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (notificationManager == null) {
@@ -1262,6 +1300,12 @@ public class AgendaUpdateService extends Service {
 
         try {
             throttleNotificationPost();
+            appendNotificationOperation(context, "notify event; tag=" + eventNotificationTag(notificationKey)
+                    + "; id=" + EVENT_NOTIFICATION_ID
+                    + "; eventId=" + eventId
+                    + "; notificationKey=" + notificationKey
+                    + "; title=\"" + details.title + "\""
+                    + "; notificationWhen=" + notificationWhen);
             notificationManager.notify(eventNotificationTag(notificationKey), EVENT_NOTIFICATION_ID, builder.build());
             lastNotificationPostMs = System.currentTimeMillis();
         } catch (RuntimeException e) {
@@ -1288,6 +1332,9 @@ public class AgendaUpdateService extends Service {
         int reminderCount = reminderDetails == null ? 0 : reminderDetails.size();
         appendNotificationDiagnostic(appContext, "updateTriggeredRemindersChildNotification(): canceling child notification id="
                 + TRIGGERED_REMINDERS_CHILD_NOTIFICATION_ID + "; reminderCount=" + reminderCount);
+        appendNotificationOperation(appContext, "cancel triggered-reminders child; id="
+                + TRIGGERED_REMINDERS_CHILD_NOTIFICATION_ID
+                + "; reminderCount=" + reminderCount);
         notificationManager.cancel(TRIGGERED_REMINDERS_CHILD_NOTIFICATION_ID);
     }
 
@@ -1350,11 +1397,17 @@ public class AgendaUpdateService extends Service {
         if (doDisplayNotification) {
             NotificationManagerCompat notificationManager = NotificationManagerCompat.from(appContext);
             appendNotificationDiagnostic(appContext, "createSummaryNotification(): canceling legacy summary id=" + LEGACY_SUMMARY_NOTIFICATION_ID);
+            appendNotificationOperation(appContext, "cancel legacy summary; id=" + LEGACY_SUMMARY_NOTIFICATION_ID);
             notificationManager.cancel(LEGACY_SUMMARY_NOTIFICATION_ID);
             appendNotificationDiagnostic(appContext, "createSummaryNotification(): canceling legacy tagged summary tag="
                     + LEGACY_NOTIFICATION_GROUP_ID + "; id=" + SUMMARY_NOTIFICATION_ID);
+            appendNotificationOperation(appContext, "cancel legacy tagged summary; tag="
+                    + LEGACY_NOTIFICATION_GROUP_ID + "; id=" + SUMMARY_NOTIFICATION_ID);
             notificationManager.cancel(LEGACY_NOTIFICATION_GROUP_ID, SUMMARY_NOTIFICATION_ID);
             throttleNotificationPost();
+            appendNotificationOperation(appContext, "notify summary; tag=" + groupKey
+                    + "; id=" + SUMMARY_NOTIFICATION_ID
+                    + "; reminderCount=" + reminderCount);
             notificationManager.notify(groupKey, SUMMARY_NOTIFICATION_ID, summaryNotification);
             lastNotificationPostMs = System.currentTimeMillis();
         }
@@ -1407,6 +1460,7 @@ public class AgendaUpdateService extends Service {
                         .build();
         if (doDisplayNotification) {
             NotificationManagerCompat notificationManager = NotificationManagerCompat.from(appContext);
+            appendNotificationOperation(appContext, "notify foreground service notification; id=" + SERV_NOTIFICATION_ID);
             notificationManager.notify(SERV_NOTIFICATION_ID, summaryNotification);
         }
         return(summaryNotification);
@@ -1417,13 +1471,20 @@ public class AgendaUpdateService extends Service {
         for (String groupKey : currentSummarySignatures.keySet()) {
             appendNotificationDiagnostic(appContext, "removeSummaryNotification(): canceling current summary tag="
                     + groupKey + "; id=" + SUMMARY_NOTIFICATION_ID);
+            appendNotificationOperation(appContext, "cancel current summary; tag="
+                    + groupKey + "; id=" + SUMMARY_NOTIFICATION_ID);
             notificationManager.cancel(groupKey, SUMMARY_NOTIFICATION_ID);
         }
         appendNotificationDiagnostic(appContext, "removeSummaryNotification(): canceling untagged summary id=" + SUMMARY_NOTIFICATION_ID);
+        appendNotificationOperation(appContext, "cancel untagged summary; tag="
+                + MY_NOTIFICATION_GROUP_ID + "; id=" + SUMMARY_NOTIFICATION_ID);
         notificationManager.cancel(MY_NOTIFICATION_GROUP_ID, SUMMARY_NOTIFICATION_ID);
         appendNotificationDiagnostic(appContext, "removeSummaryNotification(): canceling legacy untagged summary id=" + LEGACY_SUMMARY_NOTIFICATION_ID);
+        appendNotificationOperation(appContext, "cancel legacy untagged summary; id=" + LEGACY_SUMMARY_NOTIFICATION_ID);
         notificationManager.cancel(LEGACY_SUMMARY_NOTIFICATION_ID);
         appendNotificationDiagnostic(appContext, "removeSummaryNotification(): canceling legacy tagged summary tag="
+                + LEGACY_NOTIFICATION_GROUP_ID + "; id=" + SUMMARY_NOTIFICATION_ID);
+        appendNotificationOperation(appContext, "cancel legacy tagged summary; tag="
                 + LEGACY_NOTIFICATION_GROUP_ID + "; id=" + SUMMARY_NOTIFICATION_ID);
         notificationManager.cancel(LEGACY_NOTIFICATION_GROUP_ID, SUMMARY_NOTIFICATION_ID);
     }
@@ -1452,6 +1513,8 @@ public class AgendaUpdateService extends Service {
                 if (notificationId >= FIRST_EVENT_NOTIFICATION_ID && notificationId <= MAX_STALE_NOTIFICATION_ID_TO_CLEAN) {
                     appendNotificationDiagnostic(context, "removeStaleIndividualNotifications(): canceling legacy untagged notification; "
                             + describeNotification(activeNotification));
+                    appendNotificationOperation(context, "cancel stale legacy untagged notification; id="
+                            + notificationId + "; " + describeNotification(activeNotification));
                     notificationManager.cancel(notificationId);
                 }
             }
@@ -1533,6 +1596,9 @@ public class AgendaUpdateService extends Service {
                 if (notificationKey != null && !activeNotificationKeys.contains(notificationKey)) {
                     appendNotificationDiagnostic(context, "removeStaleTaggedNotifications(): canceling stale event notification; notificationKey="
                             + notificationKey + "; " + describeNotification(activeNotification));
+                    appendNotificationOperation(context, "cancel stale tagged event notification; notificationKey="
+                            + notificationKey + "; tag=" + activeNotification.getTag()
+                            + "; id=" + activeNotification.getId());
                     notificationManager.cancel(activeNotification.getTag(), activeNotification.getId());
                 }
             }
@@ -1559,6 +1625,8 @@ public class AgendaUpdateService extends Service {
                         && !activeSummarySignatures.containsKey(tag)) {
                     appendNotificationDiagnostic(context, "removeStaleSummaryNotifications(): canceling stale summary notification; "
                             + describeNotification(activeNotification));
+                    appendNotificationOperation(context, "cancel stale summary notification; tag="
+                            + tag + "; id=" + activeNotification.getId());
                     notificationManager.cancel(tag, activeNotification.getId());
                 }
             }
@@ -1680,6 +1748,9 @@ public class AgendaUpdateService extends Service {
                 appendNotificationDiagnostic(context, "updateNotifications(): canceling leftover event notification; notificationKey="
                         + notificationKey + "; tag=" + eventNotificationTag(notificationKey)
                         + "; id=" + EVENT_NOTIFICATION_ID);
+                appendNotificationOperation(context, "cancel leftover event notification; notificationKey="
+                        + notificationKey + "; tag=" + eventNotificationTag(notificationKey)
+                        + "; id=" + EVENT_NOTIFICATION_ID);
                 notificationManager.cancel(eventNotificationTag(notificationKey), EVENT_NOTIFICATION_ID);
                 changed=true;
             }
@@ -1702,6 +1773,8 @@ public class AgendaUpdateService extends Service {
         for (String groupKey : currentSummarySignatures.keySet()) {
             if (!newSummarySignatures.containsKey(groupKey)) {
                 appendNotificationDiagnostic(context, "updateNotifications(): canceling leftover summary notification; tag="
+                        + groupKey + "; id=" + SUMMARY_NOTIFICATION_ID);
+                appendNotificationOperation(context, "cancel leftover summary notification; tag="
                         + groupKey + "; id=" + SUMMARY_NOTIFICATION_ID);
                 notificationManager.cancel(groupKey, SUMMARY_NOTIFICATION_ID);
                 changed = true;
@@ -1819,6 +1892,9 @@ public class AgendaUpdateService extends Service {
                 if (activeEventId != null && activeEventId == eventId) {
                     appendNotificationDiagnostic(ctx, "removeNotification(): canceling notification for eventId="
                             + eventId + "; " + describeNotification(activeNotification));
+                    appendNotificationOperation(ctx, "cancel event notification by eventId; eventId="
+                            + eventId + "; tag=" + activeNotification.getTag()
+                            + "; id=" + activeNotification.getId());
                     notificationManager.cancel(activeNotification.getTag(), activeNotification.getId());
                 }
             }

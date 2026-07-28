@@ -1,6 +1,8 @@
 package gr.ictpro.jsalatas.agendawidget.ui;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -17,6 +19,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.AsyncTask;
 import android.os.Binder;
@@ -25,6 +28,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.os.Process;
+import android.os.SystemClock;
 import android.provider.CalendarContract;
 import android.support.annotation.Nullable;
 import android.support.v7.app.AlertDialog;
@@ -35,6 +41,7 @@ import android.text.SpannableString;
 import android.util.Patterns;
 import android.util.Log;
 import android.view.ContextThemeWrapper;
+import android.view.Display;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.NumberPicker;
@@ -177,6 +184,13 @@ public class AgendaUpdateService extends Service {
     final static String NOTIFICATION_CHANNEL_ID = "AgendaWidget Notification Channel";
     final static String SERV_NOTIFICATION_CHANNEL_ID = NOTIFICATION_CHANNEL_ID; //"Fg Service Notification Channel";
     final static String EXTRA_EVENT_ID = "eventId";
+    final static String EXTRA_NOTIFICATION_TAG = "notificationTag";
+    final static String EXTRA_NOTIFICATION_KEY = "notificationKey";
+    final static String EXTRA_NOTIFICATION_GROUP_KEY = "notificationGroupKey";
+    final static String EXTRA_NOTIFICATION_TITLE = "notificationTitle";
+    final static String EXTRA_NOTIFICATION_TEXT = "notificationText";
+    final static String EXTRA_NOTIFICATION_WHEN = "notificationWhen";
+    final static String EXTRA_NOTIFICATION_CREATED_AT = "notificationCreatedAt";
     final static String EVENT_NOTIFICATION_TAG_PREFIX = "event:";
     // ID for grouping notifications
     final static String MY_NOTIFICATION_GROUP_ID = BuildConfig.APPLICATION_ID + ".GROUP_REMINDER_NOTIFICATIONS";
@@ -625,7 +639,8 @@ public class AgendaUpdateService extends Service {
                     int id = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1);
                     appendNotificationDiagnostic(context, "br2: received action=" + intent.getAction()
                             + "; notificationRequestId=" + id
-                            + "; rawIntent=" + intent);
+                            + "; rawIntent=" + intent
+                            + "; extras=" + describeIntentExtras(intent));
                     if (id == -1) return (null);
                     Log.v("MYCALENDAR", "br2: got dismiss for id=" + id);
                     long eventId = intent.getLongExtra(EXTRA_EVENT_ID, -1);
@@ -658,6 +673,8 @@ public class AgendaUpdateService extends Service {
                         }
                     } else if (intent.getAction().equals(ACTION_SWIPE_DISMISS)) {
                         appendNotificationDiagnostic(context, "received swipe dismiss event; intent=" + intent);
+                        appendNotificationDiagnostic(context, "br2 ACTION_SWIPE_DISMISS intent details: " + describeIntentExtras(intent));
+                        appendRuntimeState(context, "br2 ACTION_SWIPE_DISMISS");
                         appendRecentNotificationOperations(context, "br2 ACTION_SWIPE_DISMISS");
                         appendNotificationSnapshot(context, "br2 ACTION_SWIPE_DISMISS before event lookup");
                         ExtendedCalendarEvent event = eventFromIntent(context, intent);
@@ -1155,6 +1172,99 @@ public class AgendaUpdateService extends Service {
         }
     }
 
+    private String describeIntentExtras(Intent intent) {
+        Bundle extras = intent.getExtras();
+        if (extras == null || extras.isEmpty()) {
+            return "<none>";
+        }
+
+        StringBuilder builder = new StringBuilder();
+        boolean first = true;
+        for (String key : extras.keySet()) {
+            if (!first) {
+                builder.append("; ");
+            }
+            first = false;
+            Object value = extras.get(key);
+            builder.append(key).append("=").append(value);
+        }
+        return builder.toString();
+    }
+
+    private void appendRuntimeState(Context context, String reason) {
+        StringBuilder builder = new StringBuilder();
+        builder.append(reason).append(": runtime state; currentTimeMs=").append(System.currentTimeMillis())
+                .append("; elapsedRealtimeMs=").append(SystemClock.elapsedRealtime())
+                .append("; uptimeMs=").append(SystemClock.uptimeMillis())
+                .append("; pid=").append(Process.myPid())
+                .append("; thread=").append(Thread.currentThread().getName());
+
+        try {
+            ActivityManager.RunningAppProcessInfo processInfo = new ActivityManager.RunningAppProcessInfo();
+            ActivityManager.getMyMemoryState(processInfo);
+            builder.append("; processImportance=").append(processInfo.importance)
+                    .append("; processImportanceReasonCode=").append(processInfo.importanceReasonCode);
+        } catch (RuntimeException e) {
+            builder.append("; processStateError=").append(e);
+        }
+
+        PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        if (powerManager != null) {
+            builder.append("; interactive=").append(powerManager.isInteractive());
+        } else {
+            builder.append("; interactive=<no PowerManager>");
+        }
+
+        KeyguardManager keyguardManager = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+        if (keyguardManager != null) {
+            builder.append("; keyguardLocked=").append(keyguardManager.isKeyguardLocked())
+                    .append("; deviceLocked=").append(keyguardManager.isDeviceLocked());
+        } else {
+            builder.append("; keyguard=<no KeyguardManager>");
+        }
+
+        DisplayManager displayManager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager != null) {
+            Display[] displays = displayManager.getDisplays();
+            builder.append("; displays=");
+            if (displays == null || displays.length == 0) {
+                builder.append("<none>");
+            } else {
+                for (int i = 0; i < displays.length; i++) {
+                    if (i > 0) {
+                        builder.append(", ");
+                    }
+                    Display display = displays[i];
+                    builder.append("[id=").append(display.getDisplayId())
+                            .append(", name=").append(display.getName())
+                            .append(", state=").append(displayStateName(display.getState()))
+                            .append("]");
+                }
+            }
+        } else {
+            builder.append("; displays=<no DisplayManager>");
+        }
+
+        appendNotificationDiagnostic(context, builder.toString());
+    }
+
+    private String displayStateName(int state) {
+        switch (state) {
+            case Display.STATE_OFF:
+                return "OFF";
+            case Display.STATE_ON:
+                return "ON";
+            case Display.STATE_DOZE:
+                return "DOZE";
+            case Display.STATE_DOZE_SUSPEND:
+                return "DOZE_SUSPEND";
+            case Display.STATE_UNKNOWN:
+                return "UNKNOWN";
+            default:
+                return String.valueOf(state);
+        }
+    }
+
     boolean isWebUrl(String value) {
         return value != null && Patterns.WEB_URL.matcher(value.trim()).matches();
     }
@@ -1183,6 +1293,13 @@ public class AgendaUpdateService extends Service {
     }
 
     PendingIntent createActionIntent(Context context,int id,long eventId,String action) {
+        return createActionIntent(context, id, eventId, action, null, null, -1);
+    }
+
+    PendingIntent createActionIntent(Context context, int id, long eventId, String action,
+                                     @Nullable String notificationKey,
+                                     @Nullable NotificationDetails details,
+                                     long notificationWhen) {
         //if (!NEW_INTENTS) setupBroadcastReceiver();
 
         Log.v("MYCALENDAR","creating intent with id="+id+" and event id="+eventId+" for action "+action);
@@ -1191,6 +1308,19 @@ public class AgendaUpdateService extends Service {
         actionIntent.setAction(action);
         actionIntent.putExtra(EXTRA_NOTIFICATION_ID, id);
         actionIntent.putExtra(EXTRA_EVENT_ID, eventId);
+        if (notificationKey != null) {
+            actionIntent.putExtra(EXTRA_NOTIFICATION_KEY, notificationKey);
+            actionIntent.putExtra(EXTRA_NOTIFICATION_TAG, eventNotificationTag(notificationKey));
+        }
+        if (details != null) {
+            actionIntent.putExtra(EXTRA_NOTIFICATION_GROUP_KEY, details.groupKey);
+            actionIntent.putExtra(EXTRA_NOTIFICATION_TITLE, details.title);
+            actionIntent.putExtra(EXTRA_NOTIFICATION_TEXT, notificationContentText(details));
+        }
+        if (notificationWhen >= 0) {
+            actionIntent.putExtra(EXTRA_NOTIFICATION_WHEN, notificationWhen);
+        }
+        actionIntent.putExtra(EXTRA_NOTIFICATION_CREATED_AT, System.currentTimeMillis());
         // TODO remove this line
         PendingIntent actionPendingIntent =
                 PendingIntent.getBroadcast(context, id, actionIntent, PendingIntent.FLAG_UPDATE_CURRENT);
@@ -1240,11 +1370,11 @@ public class AgendaUpdateService extends Service {
         //createNotificationChannel(context,NOTIFICATION_CHANNEL_ID);
 
         int requestCode=notificationRequestCode(notificationKey);
-        PendingIntent tapIntent=createActionIntent(context,requestCode,eventId,ACTION_VIEW);
+        PendingIntent tapIntent=createActionIntent(context,requestCode,eventId,ACTION_VIEW, notificationKey, details, notificationWhen);
 //        PendingIntent snoozePendingIntent=createActionIntent(context,id,eventId,ACTION_SNOOZE);
         PendingIntent snoozePendingIntent=createActivityActionIntent(context,requestCode,eventId,ACTION_SNOOZE);
-        PendingIntent dismissPendingIntent=createActionIntent(context,requestCode,eventId,ACTION_DISMISS);
-        PendingIntent swipeDismissPendingIntent=createActionIntent(context,requestCode,eventId,ACTION_SWIPE_DISMISS);
+        PendingIntent dismissPendingIntent=createActionIntent(context,requestCode,eventId,ACTION_DISMISS, notificationKey, details, notificationWhen);
+        PendingIntent swipeDismissPendingIntent=createActionIntent(context,requestCode,eventId,ACTION_SWIPE_DISMISS, notificationKey, details, notificationWhen);
         PendingIntent locationPendingIntent=createLocationActionIntent(context, requestCode ^ 0x31f17c09, details);
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)

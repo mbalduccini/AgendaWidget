@@ -167,6 +167,7 @@ public class AgendaUpdateService extends Service {
     final static int LEGACY_SUMMARY_NOTIFICATION_ID = -1;
     final static int MAX_STALE_NOTIFICATION_ID_TO_CLEAN = 32;
     final static long MIN_NOTIFICATION_POST_INTERVAL_MS = 300;
+    final static long REMINDER_NOTIFICATION_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000L;
     final static long NOTIFICATION_DIAGNOSTIC_MAX_BYTES = 1024 * 1024;
     final static int RECENT_NOTIFICATION_OPERATIONS_MAX = 80;
     final static long SWIPE_DISMISS_BATCH_WINDOW_MS = 750;
@@ -273,12 +274,14 @@ public class AgendaUpdateService extends Service {
         final String notificationKey;
         final NotificationDetails details;
         final boolean needsUpdate;
+        final String updateReason;
 
-        PendingReminderNotification(long eventId, String notificationKey, NotificationDetails details, boolean needsUpdate) {
+        PendingReminderNotification(long eventId, String notificationKey, NotificationDetails details, boolean needsUpdate, String updateReason) {
             this.eventId = eventId;
             this.notificationKey = notificationKey;
             this.details = details;
             this.needsUpdate = needsUpdate;
+            this.updateReason = updateReason;
         }
     }
 
@@ -1668,6 +1671,33 @@ public class AgendaUpdateService extends Service {
         return activeNotificationKeys;
     }
 
+    private Map<String, Long> getActiveNotificationPostTimes(Context context) {
+        Map<String, Long> activeNotificationPostTimes = new HashMap<>();
+        NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (notificationManager == null) {
+            Log.w("MYCALENDAR", "Cannot query active notification post times: NotificationManager is null");
+            return null;
+        }
+
+        try {
+            for (StatusBarNotification activeNotification : notificationManager.getActiveNotifications()) {
+                if (!BuildConfig.APPLICATION_ID.equals(activeNotification.getPackageName())) {
+                    continue;
+                }
+
+                String notificationKey = notificationKeyFromTag(activeNotification.getTag());
+                if (notificationKey != null) {
+                    activeNotificationPostTimes.put(notificationKey, activeNotification.getPostTime());
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w("MYCALENDAR", "Cannot query active notification post times", e);
+            return null;
+        }
+
+        return activeNotificationPostTimes;
+    }
+
     private List<String> getActiveSummaryKeys(Context context) {
         List<String> activeSummaryKeys = new ArrayList<>();
         NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1790,11 +1820,13 @@ public class AgendaUpdateService extends Service {
         Map<String, NotificationDetails> previousNotificationDetails = currentNotificationDetails;
         Map<String, NotificationDetails> newNotificationDetails = new HashMap<>();
         List<String> activeNotificationKeys = getActiveNotificationKeys(context);
+        Map<String, Long> activeNotificationPostTimes = getActiveNotificationPostTimes(context);
         List<String> activeSummaryKeys = getActiveSummaryKeys(context);
         List<NotificationDetails> triggeredReminderDetails = new ArrayList<>();
         Map<String, List<NotificationDetails>> triggeredReminderDetailsByGroup = new HashMap<>();
         List<PendingReminderNotification> pendingReminderNotifications = new ArrayList<>();
         removeStaleIndividualNotifications(context);
+        long updateStartTime = System.currentTimeMillis();
 
         // Create or update only the notifications whose content actually changed.
         newNotifications=new ArrayList<>();
@@ -1820,8 +1852,24 @@ public class AgendaUpdateService extends Service {
                     groupReminderDetails.add(details);
                     boolean isCached = previousNotifications.contains(notificationKey);
                     boolean isActive = activeNotificationKeys == null || activeNotificationKeys.contains(notificationKey);
-                    boolean needsUpdate = !isCached || !isActive || !details.matches(previousDetails);
-                    pendingReminderNotifications.add(new PendingReminderNotification(eventId, notificationKey, details, needsUpdate));
+                    Long activeNotificationPostTime = activeNotificationPostTimes == null ? null : activeNotificationPostTimes.get(notificationKey);
+                    boolean needsPeriodicRefresh = isActive
+                            && activeNotificationPostTime != null
+                            && updateStartTime - activeNotificationPostTime >= REMINDER_NOTIFICATION_REFRESH_INTERVAL_MS;
+                    boolean detailsChanged = !details.matches(previousDetails);
+                    boolean needsUpdate = !isCached || !isActive || detailsChanged || needsPeriodicRefresh;
+                    String updateReason = null;
+                    if (!isCached) {
+                        updateReason = "not cached";
+                    } else if (!isActive) {
+                        updateReason = "not active";
+                    } else if (detailsChanged) {
+                        updateReason = "details changed";
+                    } else if (needsPeriodicRefresh) {
+                        updateReason = "periodic refresh before Samsung notification TTL; activeNotificationAgeMs="
+                                + (updateStartTime - activeNotificationPostTime);
+                    }
+                    pendingReminderNotifications.add(new PendingReminderNotification(eventId, notificationKey, details, needsUpdate, updateReason));
                     newNotifications.add(notificationKey);
                     newNotificationDetails.put(notificationKey, details);
                 }
@@ -1842,6 +1890,9 @@ public class AgendaUpdateService extends Service {
             PendingReminderNotification pendingNotification = pendingReminderNotifications.get(index);
             if (pendingNotification.needsUpdate) {
                 long notificationWhen = notificationOrderBase - index;
+                appendNotificationDiagnostic(context, "updateNotifications(): posting reminder notification; notificationKey="
+                        + pendingNotification.notificationKey
+                        + "; reason=" + pendingNotification.updateReason);
                 createNotification(context, pendingNotification.eventId, pendingNotification.notificationKey,
                         pendingNotification.details, notificationWhen);
                 changed = true;

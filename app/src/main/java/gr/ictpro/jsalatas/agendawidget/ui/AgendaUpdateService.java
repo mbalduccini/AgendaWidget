@@ -1080,6 +1080,7 @@ public class AgendaUpdateService extends Service {
         return new File(baseDir, "notification-diagnostics.log");
     }
 
+    // TODO: remove this persistent notification diagnostic logging once the notification TTL issue is resolved.
     private void appendNotificationDiagnostic(Context context, String message) {
         Log.w("MYCALENDAR", message);
         synchronized (notificationDiagnosticLogSyncObject) {

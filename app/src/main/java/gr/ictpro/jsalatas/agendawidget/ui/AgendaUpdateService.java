@@ -274,13 +274,16 @@ public class AgendaUpdateService extends Service {
         final String notificationKey;
         final NotificationDetails details;
         final boolean needsUpdate;
+        final boolean cancelBeforeNotify;
         final String updateReason;
 
-        PendingReminderNotification(long eventId, String notificationKey, NotificationDetails details, boolean needsUpdate, String updateReason) {
+        PendingReminderNotification(long eventId, String notificationKey, NotificationDetails details,
+                                    boolean needsUpdate, boolean cancelBeforeNotify, String updateReason) {
             this.eventId = eventId;
             this.notificationKey = notificationKey;
             this.details = details;
             this.needsUpdate = needsUpdate;
+            this.cancelBeforeNotify = cancelBeforeNotify;
             this.updateReason = updateReason;
         }
     }
@@ -1371,6 +1374,10 @@ public class AgendaUpdateService extends Service {
     }
 
     void createNotification(Context context,long eventId,String notificationKey,NotificationDetails details,long notificationWhen) {
+        createNotification(context, eventId, notificationKey, details, notificationWhen, false);
+    }
+
+    void createNotification(Context context,long eventId,String notificationKey,NotificationDetails details,long notificationWhen, boolean cancelBeforeNotify) {
         //createNotificationChannel(context,NOTIFICATION_CHANNEL_ID);
 
         int requestCode=notificationRequestCode(notificationKey);
@@ -1431,6 +1438,17 @@ public class AgendaUpdateService extends Service {
         NotificationManagerCompat notificationManager = NotificationManagerCompat.from(context);
 
         try {
+            if (cancelBeforeNotify) {
+                appendNotificationDiagnostic(context, "createNotification(): canceling existing notification before repost; tag="
+                        + eventNotificationTag(notificationKey)
+                        + "; id=" + EVENT_NOTIFICATION_ID
+                        + "; notificationKey=" + notificationKey);
+                appendNotificationOperation(context, "cancel event before repost; tag="
+                        + eventNotificationTag(notificationKey)
+                        + "; id=" + EVENT_NOTIFICATION_ID
+                        + "; notificationKey=" + notificationKey);
+                notificationManager.cancel(eventNotificationTag(notificationKey), EVENT_NOTIFICATION_ID);
+            }
             throttleNotificationPost();
             appendNotificationOperation(context, "notify event; tag=" + eventNotificationTag(notificationKey)
                     + "; id=" + EVENT_NOTIFICATION_ID
@@ -1867,10 +1885,11 @@ public class AgendaUpdateService extends Service {
                     } else if (detailsChanged) {
                         updateReason = "details changed";
                     } else if (needsPeriodicRefresh) {
-                        updateReason = "periodic refresh before Samsung notification TTL; activeNotificationAgeMs="
+                        updateReason = "periodic hard refresh before Samsung notification TTL; activeNotificationAgeMs="
                                 + (updateStartTime - activeNotificationPostTime);
                     }
-                    pendingReminderNotifications.add(new PendingReminderNotification(eventId, notificationKey, details, needsUpdate, updateReason));
+                    pendingReminderNotifications.add(new PendingReminderNotification(eventId, notificationKey,
+                            details, needsUpdate, needsPeriodicRefresh, updateReason));
                     newNotifications.add(notificationKey);
                     newNotificationDetails.put(notificationKey, details);
                 }
@@ -1895,7 +1914,7 @@ public class AgendaUpdateService extends Service {
                         + pendingNotification.notificationKey
                         + "; reason=" + pendingNotification.updateReason);
                 createNotification(context, pendingNotification.eventId, pendingNotification.notificationKey,
-                        pendingNotification.details, notificationWhen);
+                        pendingNotification.details, notificationWhen, pendingNotification.cancelBeforeNotify);
                 changed = true;
             }
         }

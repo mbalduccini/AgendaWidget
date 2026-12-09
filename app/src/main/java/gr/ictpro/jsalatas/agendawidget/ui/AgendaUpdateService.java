@@ -56,9 +56,11 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 
@@ -1490,6 +1492,12 @@ public class AgendaUpdateService extends Service {
     }
 
     public Notification createSummaryNotification(Context appContext, String channel, String groupKey, List<NotificationDetails> reminderDetails, boolean doDisplayNotification) {
+        return createSummaryNotification(appContext, channel, groupKey, reminderDetails, doDisplayNotification,
+                System.currentTimeMillis(), false);
+    }
+
+    private Notification createSummaryNotification(Context appContext, String channel, String groupKey,
+            List<NotificationDetails> reminderDetails, boolean doDisplayNotification, long createdAt, boolean quietRefresh) {
         //createNotificationChannel(appContext,channel);
         //PendingIntent tapIntent=createActionIntent(appContext,0,0,ACTION_OPEN_APP);
         PackageManager pm = getPackageManager();
@@ -1530,8 +1538,10 @@ public class AgendaUpdateService extends Service {
                         //set this notification as the summary for the group
                         .setGroupSummary(true)
                         .setSortKey("0_summary")
-                        .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY);
+                        .setGroupAlertBehavior(quietRefresh ? NotificationCompat.GROUP_ALERT_CHILDREN : NotificationCompat.GROUP_ALERT_SUMMARY);
 
+        // Keep the age of the original summary across in-place updates and service restarts.
+        builder.getExtras().putLong(EXTRA_NOTIFICATION_CREATED_AT, createdAt);
         Notification summaryNotification = builder.build();
         if (doDisplayNotification) {
             NotificationManagerCompat notificationManager = NotificationManagerCompat.from(appContext);
@@ -1717,8 +1727,8 @@ public class AgendaUpdateService extends Service {
         return activeNotificationPostTimes;
     }
 
-    private List<String> getActiveSummaryKeys(Context context) {
-        List<String> activeSummaryKeys = new ArrayList<>();
+    private Map<String, Long> getActiveSummaryCreationTimes(Context context) {
+        Map<String, Long> creationTimes = new HashMap<>();
         NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (notificationManager == null) {
             Log.w("MYCALENDAR", "Cannot query active summary notifications: NotificationManager is null");
@@ -1734,7 +1744,9 @@ public class AgendaUpdateService extends Service {
                 if (activeNotification.getId() == SUMMARY_NOTIFICATION_ID
                         && activeNotification.getTag() != null
                         && activeNotification.getTag().startsWith(MY_NOTIFICATION_GROUP_ID)) {
-                    activeSummaryKeys.add(activeNotification.getTag());
+                    // Summaries from older releases have no timestamp. Renew them on the first scan.
+                    creationTimes.put(activeNotification.getTag(),
+                            activeNotification.getNotification().extras.getLong(EXTRA_NOTIFICATION_CREATED_AT, 0L));
                 }
             }
         } catch (RuntimeException e) {
@@ -1742,7 +1754,7 @@ public class AgendaUpdateService extends Service {
             return null;
         }
 
-        return activeSummaryKeys;
+        return creationTimes;
     }
 
     private void removeStaleTaggedNotifications(Context context, List<String> activeNotificationKeys) {
@@ -1825,8 +1837,6 @@ public class AgendaUpdateService extends Service {
     }
 
     private void updateNotifications(Context context, boolean sendChangedBroadcast) {
-        boolean changed=false;
-
         synchronized(mainSyncObject) {
             if (updateInProgress) {
                 Log.w("MYCALENDAR", "updateNotifications(): update already in progress; ignoring the additional updateNotifications request");
@@ -1835,12 +1845,30 @@ public class AgendaUpdateService extends Service {
             updateInProgress = true;
         }
 
+        boolean changed;
+        try {
+            changed = reconcileNotifications(context);
+        } catch (RuntimeException e) {
+            Log.e("MYCALENDAR", "Cannot finish updating reminder notifications; will retry on the next scan", e);
+            return;
+        } finally {
+            synchronized (mainSyncObject) {
+                updateInProgress = false;
+            }
+        }
+        if (changed && sendChangedBroadcast) {
+            sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
+        }
+    }
+
+    private boolean reconcileNotifications(Context context) {
+        boolean changed = false;
         List<String> previousNotifications = currentNotifications;
         Map<String, NotificationDetails> previousNotificationDetails = currentNotificationDetails;
         Map<String, NotificationDetails> newNotificationDetails = new HashMap<>();
         List<String> activeNotificationKeys = getActiveNotificationKeys(context);
         Map<String, Long> activeNotificationPostTimes = getActiveNotificationPostTimes(context);
-        List<String> activeSummaryKeys = getActiveSummaryKeys(context);
+        Map<String, Long> activeSummaryCreationTimes = getActiveSummaryCreationTimes(context);
         List<NotificationDetails> triggeredReminderDetails = new ArrayList<>();
         Map<String, List<NotificationDetails>> triggeredReminderDetailsByGroup = new HashMap<>();
         List<PendingReminderNotification> pendingReminderNotifications = new ArrayList<>();
@@ -1905,16 +1933,35 @@ public class AgendaUpdateService extends Service {
             }
         });
 
+        // Android also removes a summary's children when the app cancels it. Cancel first,
+        // then repost every still-triggered child of that group before restoring its summary.
+        NotificationManagerCompat notificationManager = NotificationManagerCompat.from(context);
+        Set<String> groupsToRefresh = new HashSet<>();
+        if (activeSummaryCreationTimes != null) {
+            for (Map.Entry<String, Long> summary : activeSummaryCreationTimes.entrySet()) {
+                String groupKey = summary.getKey();
+                long createdAt = summary.getValue();
+                if (triggeredReminderDetailsByGroup.containsKey(groupKey)
+                        && (createdAt > updateStartTime || updateStartTime - createdAt >= REMINDER_NOTIFICATION_REFRESH_INTERVAL_MS)) {
+                    appendNotificationOperation(context, "refresh reminder group before timeout; tag=" + groupKey
+                            + "; summaryCreatedAt=" + createdAt);
+                    notificationManager.cancel(groupKey, SUMMARY_NOTIFICATION_ID);
+                    groupsToRefresh.add(groupKey);
+                }
+            }
+        }
+
         long notificationOrderBase = System.currentTimeMillis();
         for (int index = 0; index < pendingReminderNotifications.size(); index++) {
             PendingReminderNotification pendingNotification = pendingReminderNotifications.get(index);
-            if (pendingNotification.needsUpdate) {
+            boolean refreshingGroup = groupsToRefresh.contains(pendingNotification.details.groupKey);
+            if (pendingNotification.needsUpdate || refreshingGroup) {
                 long notificationWhen = notificationOrderBase - index;
                 appendNotificationDiagnostic(context, "updateNotifications(): posting reminder notification; notificationKey="
                         + pendingNotification.notificationKey
-                        + "; reason=" + pendingNotification.updateReason);
+                        + "; reason=" + (refreshingGroup ? "group summary refresh" : pendingNotification.updateReason));
                 createNotification(context, pendingNotification.eventId, pendingNotification.notificationKey,
-                        pendingNotification.details, notificationWhen, pendingNotification.cancelBeforeNotify);
+                        pendingNotification.details, notificationWhen, pendingNotification.cancelBeforeNotify && !refreshingGroup);
                 changed = true;
             }
         }
@@ -1932,7 +1979,6 @@ public class AgendaUpdateService extends Service {
         // Remove all leftover notifications
         for(String notificationKey : previousNotifications) {
             if (!newNotifications.contains(notificationKey)) {
-                NotificationManagerCompat notificationManager = NotificationManagerCompat.from(context);
                 appendNotificationDiagnostic(context, "updateNotifications(): canceling leftover event notification; notificationKey="
                         + notificationKey + "; tag=" + eventNotificationTag(notificationKey)
                         + "; id=" + EVENT_NOTIFICATION_ID);
@@ -1951,13 +1997,20 @@ public class AgendaUpdateService extends Service {
             String newSummarySignature = buildSummarySignature(groupReminderDetails);
             newSummarySignatures.put(groupKey, newSummarySignature);
             String previousSummarySignature = currentSummarySignatures.get(groupKey);
-            boolean isSummaryActive = activeSummaryKeys == null || activeSummaryKeys.contains(groupKey);
-            if (!isSummaryActive || !newSummarySignature.equals(previousSummarySignature)) {
-                createSummaryNotification(context, NOTIFICATION_CHANNEL_ID, groupKey, groupReminderDetails, true);
+            boolean missing = activeSummaryCreationTimes != null && !activeSummaryCreationTimes.containsKey(groupKey);
+            boolean refreshingGroup = groupsToRefresh.contains(groupKey);
+            if (refreshingGroup || missing || !newSummarySignature.equals(previousSummarySignature)) {
+                long summaryCreatedAt = System.currentTimeMillis();
+                if (!refreshingGroup && !missing) {
+                    // Retain the original deadline. An unknown age is retried on the next scan.
+                    summaryCreatedAt = activeSummaryCreationTimes == null ? 0L : activeSummaryCreationTimes.get(groupKey);
+                }
+                createSummaryNotification(context, NOTIFICATION_CHANNEL_ID, groupKey, groupReminderDetails, true,
+                        summaryCreatedAt, refreshingGroup && (previousSummarySignature == null
+                                || newSummarySignature.equals(previousSummarySignature)));
                 changed = true;
             }
         }
-        NotificationManagerCompat notificationManager = NotificationManagerCompat.from(context);
         for (String groupKey : currentSummarySignatures.keySet()) {
             if (!newSummarySignatures.containsKey(groupKey)) {
                 appendNotificationDiagnostic(context, "updateNotifications(): canceling leftover summary notification; tag="
@@ -1983,12 +2036,7 @@ public class AgendaUpdateService extends Service {
             }
         }
 
-        synchronized(mainSyncObject) {
-            updateInProgress = false;
-        }
-
-        if (changed && sendChangedBroadcast)
-            sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
+        return changed;
     }
 
     int numTriggeredEvents() {

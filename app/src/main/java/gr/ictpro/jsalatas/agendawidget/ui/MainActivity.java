@@ -43,7 +43,9 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.GregorianCalendar;
 import java.util.Timer;
 import java.util.TimerTask;
@@ -167,25 +169,12 @@ public class MainActivity extends AppCompatActivity {
         return(spanTitle);
     }
 
-    public class MySimpleArrayAdapter extends ArrayAdapter<String> {
+    public class MySimpleArrayAdapter extends ArrayAdapter<EventItem> {
         private final Context context;
-        private final String[] values;
 
-        private void setOnClick(final Button btn, final int val){
-            btn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-
-                    // Do whatever you want(str can be used here)
-
-                }
-            });
-        }
-
-        public MySimpleArrayAdapter(Context context,String[] values) {
-            super(context, R.layout.calendar_event_layout, values);
+        public MySimpleArrayAdapter(Context context, List<EventItem> items) {
+            super(context, R.layout.calendar_event_layout, items);
             this.context = context;
-            this.values = values;
         }
 
         @Override
@@ -193,18 +182,7 @@ public class MainActivity extends AppCompatActivity {
             LayoutInflater inflater = (LayoutInflater) context
                     .getSystemService(Context.LAYOUT_INFLATER_SERVICE);
 
-            if (mServer==null) return(null);
-
-            /*
-            if (position==0) {
-                newNotifications=new ArrayList<>();
-            }
-             */
-
-            if (position>=mServer.getEvents().size())
-                return(inflater.inflate(R.layout.calendar_event_layout, parent, false));
-
-            EventItem item = mServer.getEvents().get(position);
+            EventItem item = getItem(position);
 
             Context appContext = context;
             View v;
@@ -324,7 +302,6 @@ public class MainActivity extends AppCompatActivity {
                     public void onClick(View v) {
                         Log.w("MYCALENDAR","snooze button clicked for entry #"+position);
                         if (mServer==null) return;
-                        EventItem item = mServer.getEvents().get(position);
                         Log.w("MYCALENDAR","entry is ExtendedCalendarEvent? "+(item instanceof ExtendedCalendarEvent));
 
                         if (item instanceof ExtendedCalendarEvent) {
@@ -347,7 +324,6 @@ public class MainActivity extends AppCompatActivity {
                     public void onClick(View v) {
                         Log.w("MYCALENDAR","dismiss button clicked for entry #"+position);
                         if (mServer==null) return;
-                        EventItem item = mServer.getEvents().get(position);
 
                         if (item instanceof ExtendedCalendarEvent) {
                             mServer.handleDismiss(context, (ExtendedCalendarEvent)item);
@@ -719,16 +695,18 @@ public class MainActivity extends AppCompatActivity {
                 spinner.setVisibility(View.GONE);
                 //spinner.setVisibility(View.VISIBLE);
 
+                if (mServer == null) return;
+                List<EventItem> triggered = new ArrayList<>();
+                for (EventItem item : mServer.getEvents()) {
+                    if (!(item instanceof ExtendedCalendarEvent) || ((ExtendedCalendarEvent) item).isTriggered()) {
+                        triggered.add(item);
+                    }
+                }
                 TextView tv1 = (TextView)findViewById(R.id.tvCurrentDate);
-                tv1.setText(mServer.numTriggeredEvents()+" reminders triggered");
-
-                Log.v("MYCALENDAR", "in refreshListInUI()");
-                if (mServer==null) return;
-                String[] vals=new String[mServer.numTriggeredEvents()];
-                for(int i=0;i<vals.length;vals[i++]="");
+                tv1.setText(triggered.size() + " reminders triggered");
 
                 ListView l = findViewById(R.id.lvEvents);
-                MySimpleArrayAdapter adapter = new MySimpleArrayAdapter(context,vals);
+                MySimpleArrayAdapter adapter = new MySimpleArrayAdapter(context, triggered);
                 l.setAdapter(adapter);
                 Log.v("MYCALENDAR", "done with refreshListInUI()");
             }
@@ -774,8 +752,6 @@ public class MainActivity extends AppCompatActivity {
         if (mServer==null) return;
         mServer.clearObserverTimer();
         mServer.refreshList(context);
-        refreshListInUI();
-        Log.w("MYCALENDAR","got events: "+mServer.getEvents().size());
     }
 
 

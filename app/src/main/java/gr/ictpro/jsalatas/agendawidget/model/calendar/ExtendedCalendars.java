@@ -74,15 +74,6 @@ public class ExtendedCalendars extends Calendars {
         }
  */
 
-        int pos=-1;
-        for(EventItem e : events) {
-            pos++;
-            if (e instanceof ExtendedCalendarEvent && ((ExtendedCalendarEvent)e).getId()==id) {
-                break;
-            }
-        }
-        if (pos==-1) return(events);
-
         refreshCalendarList();
 
         String[] calendarsList = Settings.getStringPref(AgendaWidgetApplication.getContext(), "calendars", appWidgetId).split("@@@");
@@ -103,12 +94,8 @@ public class ExtendedCalendars extends Calendars {
         calendarInstance.setTimeInMillis(selectedRangeStart.getTime() + searchPeriod);
         Date selectedRangeEnd = DateUtils.dayCeil(calendarInstance.getTime());
 
-        List<EventItem> calendarEvents = new ArrayList<>();
-        calendarEvents.addAll(events);
-        Log.v("MYCALENDAR","removing from event list item number "+pos);
-        Log.v("MYCALENDAR","initial size of calendar list="+calendarEvents.size());
-        calendarEvents.remove(pos);
-        Log.v("MYCALENDAR","final size of calendar list="+calendarEvents.size());
+        List<EventItem> calendarEvents = new ArrayList<>(events);
+        calendarEvents.removeIf(e -> e instanceof ExtendedCalendarEvent && ((ExtendedCalendarEvent) e).getId() == id);
         List<EventItem> newEvents = new ExtendedCalendarFetchAdapter(LOOKAHEAD_MINUTES).fetchSingleCalendarEvent(appWidgetId,calendarsList,id,selectedRangeStart,selectedRangeEnd);
         calendarEvents.addAll(newEvents);
 

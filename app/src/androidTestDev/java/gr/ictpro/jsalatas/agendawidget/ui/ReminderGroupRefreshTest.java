@@ -17,6 +17,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -58,6 +59,8 @@ public class ReminderGroupRefreshTest {
 
     @After public void tearDown() {
         manager.cancelAll();
+        // Give Android time to remove the batch and decay its per-package enqueue rate.
+        SystemClock.sleep(1500);
         context.unregisterReceiver(receiver);
         Settings.setPref(context, "separateRemindersByCalendar", AgendaUpdateService.appWidgetId, originalGrouping);
     }
@@ -83,6 +86,11 @@ public class ReminderGroupRefreshTest {
         String otherChild = service.eventNotificationTag(service.eventNotificationKey(3, start.getTime()));
         StatusBarNotification original = awaitPost(group, 0);
         long otherPost = awaitPost(otherChild, 0).getPostTime();
+        if (separateCalendars) {
+            awaitPost(service.reminderNotificationGroupKey(context, 18), 0);
+        }
+        // This manual replacement is also a notification update on the same channel.
+        SystemClock.sleep(AgendaUpdateService.MIN_NOTIFICATION_POST_INTERVAL_MS + 100);
         Notification expiring = Notification.Builder.recoverBuilder(context, original.getNotification())
                 .setTimeoutAfter(6000).build();
         if (separateCalendars) {
@@ -126,8 +134,68 @@ public class ReminderGroupRefreshTest {
         assertEquals(0, swipeCallbacks.get());
     }
 
+    @Test public void overflowLeavesUiResponsiveAndPromotesTheNextReminder() {
+        Settings.setPref(context, "separateRemindersByCalendar", AgendaUpdateService.appWidgetId, "false");
+        final int count = 60;
+        long base = System.currentTimeMillis() - 120_000;
+        List<EventItem> reminders = new ArrayList<>();
+        for (int i = 1; i <= count; i++) {
+            reminders.add(new Reminder(i, 31, new Date(base + i * 1000L)));
+        }
+        service.events = reminders;
+
+        // Also exercise the package budget for notifications outside the reminder group.
+        Notification unrelated = new Notification.Builder(context, AgendaUpdateService.NOTIFICATION_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Other notification")
+                .setGroup("other").build();
+        manager.notify(99, unrelated);
+        manager.notify(100, unrelated);
+        long started = SystemClock.elapsedRealtime();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> service.updateNotifications(context));
+        assertTrue("main thread waited for posting", SystemClock.elapsedRealtime() - started < 2000);
+
+        // Two unrelated posts, the app summary, foreground service and Android auto-summary.
+        int children = AgendaUpdateService.MAX_PACKAGE_NOTIFICATIONS - 5;
+        int waitingId = count - children;
+        String waiting = service.eventNotificationTag(service.eventNotificationKey(waitingId, base + waitingId * 1000L));
+        String newest = service.eventNotificationTag(service.eventNotificationKey(count, base + count * 1000L));
+        String group = service.reminderNotificationGroupKey(context, 31);
+        StatusBarNotification summary = awaitPost(group, 0, 45000);
+        assertEquals(count + " reminders triggered", summary.getNotification().extras.getCharSequence(Notification.EXTRA_TITLE));
+        assertTrue(manager.getActiveNotifications().length <= AgendaUpdateService.MAX_PACKAGE_NOTIFICATIONS);
+        int displayed = 0;
+        for (StatusBarNotification n : manager.getActiveNotifications()) {
+            if (service.isEventNotificationTag(n.getTag())) displayed++;
+        }
+        assertEquals(children, displayed);
+        assertEquals(count, service.numTriggeredEvents());
+        for (StatusBarNotification n : manager.getActiveNotifications()) {
+            assertNotEquals(waiting, n.getTag());
+        }
+
+        // Repeated full-capacity scans must leave the visible posts alone.
+        long newestPost = awaitPost(newest, 0).getPostTime();
+        service.updateNotifications(context);
+        SystemClock.sleep(1000);
+        assertEquals(newestPost, awaitPost(newest, 0).getPostTime());
+        assertEquals(summary.getPostTime(), awaitPost(group, 0).getPostTime());
+
+        service.events = new ArrayList<>(reminders.subList(0, count - 1));
+        service.updateNotifications(context);
+        assertNotNull(awaitPost(waiting, 0));
+        assertNotNull(awaitPost(group, summary.getPostTime()));
+        for (StatusBarNotification n : manager.getActiveNotifications()) {
+            assertNotEquals(newest, n.getTag());
+        }
+        assertEquals(0, swipeCallbacks.get());
+    }
+
     private StatusBarNotification awaitPost(String tag, long after) {
-        long deadline = SystemClock.elapsedRealtime() + 4000;
+        return awaitPost(tag, after, 4000);
+    }
+
+    private StatusBarNotification awaitPost(String tag, long after, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         do {
             for (StatusBarNotification entry : manager.getActiveNotifications()) {
                 if (tag.equals(entry.getTag()) && entry.getPostTime() > after) return entry;

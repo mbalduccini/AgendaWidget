@@ -63,6 +63,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import gr.ictpro.jsalatas.agendawidget.BuildConfig;
 import gr.ictpro.jsalatas.agendawidget.R;
@@ -168,6 +171,10 @@ public class AgendaUpdateService extends Service {
     final static int SUMMARY_NOTIFICATION_ID = 0;
     final static int LEGACY_SUMMARY_NOTIFICATION_ID = -1;
     final static int MAX_STALE_NOTIFICATION_ID_TO_CLEAN = 32;
+    // The Android notification service limits each package to 50 outstanding notifications.
+    static final int MAX_PACKAGE_NOTIFICATIONS = 50;
+    // Android marks the summary it creates while grouped children are being posted.
+    private static final int FLAG_AUTOGROUP_SUMMARY = 0x400;
     final static long MIN_NOTIFICATION_POST_INTERVAL_MS = 300;
     final static long REMINDER_NOTIFICATION_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000L;
     final static long NOTIFICATION_DIAGNOSTIC_MAX_BYTES = 1024 * 1024;
@@ -215,13 +222,12 @@ public class AgendaUpdateService extends Service {
     private AgendaWidget.TaskObserver[] taskObservers;
 
     //BroadcastReceiver br = null;
-    List<String> currentNotifications = new ArrayList<>();
-    List<String> newNotifications = new ArrayList<>();
     Map<String, NotificationDetails> currentNotificationDetails = new HashMap<>();
     Map<String, String> currentSummarySignatures = new HashMap<>();
-    List<EventItem> events = new ArrayList<>();
+    volatile List<EventItem> events = new ArrayList<>();
     boolean legacyUntaggedNotificationsCleaned = false;
-    long lastNotificationPostMs = 0;
+    // Android rate-limits the package across service instances.
+    private static long lastNotificationPostMs;
     private final Object swipeDismissDialogSyncObject = new Object();
     private final List<ExtendedCalendarEvent> pendingSwipeDismissConfirmations = new ArrayList<>();
     private final Handler swipeDismissBatchHandler = new Handler(Looper.getMainLooper());
@@ -233,9 +239,11 @@ public class AgendaUpdateService extends Service {
     public final static String EVENTS_UPDATED_BROADCAST = AgendaUpdateService.class.getName() + "EventsUpdated";
     public final static String BROADCAST_EXTRA = "extraStringData";
 
-    boolean updateInProgress = false;
-
-    private Object mainSyncObject = new Object();
+    private final ExecutorService reminderWorker = Executors.newSingleThreadExecutor();
+    private final Object refreshLock = new Object();
+    private boolean scanQueued;
+    private boolean reloadRequested;
+    private int lastTriggeredCount;
     private final Object notificationDiagnosticLogSyncObject = new Object();
     private final Object recentNotificationOperationsSyncObject = new Object();
     private final Deque<String> recentNotificationOperations = new ArrayDeque<>();
@@ -382,10 +390,7 @@ public class AgendaUpdateService extends Service {
     public void handleDismiss(Context context, ExtendedCalendarEvent event) {
         Log.v("MYCALENDAR", "in handleDismiss(); " + describeEvent(event));
         ExtendedCalendars.dismissCalDAVEventReminders(event);
-        // TODO just call updateNotifications() after the refresh instead of using removeNotification()
-        removeNotification(context, event.getId());
-        refreshOneEvent(appWidgetId, event.getId());
-        sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
+        refreshChangedReminder(event.getId());
     }
 
     public ExtendedCalendarEvent findCalendarEvent(long eventId) {
@@ -400,10 +405,7 @@ public class AgendaUpdateService extends Service {
 
     public void snoozeEvent(Context context, ExtendedCalendarEvent event, long snoozeMinutes) {
         ExtendedCalendars.snoozeCalDAVEventReminders(event, snoozeMinutes);
-        // TODO just call updateNotifications() after the refresh instead of using removeNotification()
-        removeNotification(context, event.getId());
-        refreshOneEvent(appWidgetId, event.getId());
-        sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
+        refreshChangedReminder(event.getId());
     }
 
     public void handleSnooze(Context context, ExtendedCalendarEvent event) {
@@ -655,13 +657,7 @@ public class AgendaUpdateService extends Service {
                     if (eventId == -1) return (null);
                     Log.v("MYCALENDAR", "br2: got dismiss for eventid=" + eventId);
 
-                    ExtendedCalendarEvent event = null;
-                    for (EventItem item : events) {
-                        if (item instanceof ExtendedCalendarEvent) {
-                            event = (ExtendedCalendarEvent) item;
-                            if (event.getId() == eventId) break;
-                        }
-                    }
+                    ExtendedCalendarEvent event = findCalendarEvent(eventId);
                     if (event == null) {
                         // TODO: this should never happen
                         appendNotificationDiagnostic(context, "br2: operation clicked for event with id=" + eventId + ", but no such id was found in events. Ignoring");
@@ -1459,14 +1455,17 @@ public class AgendaUpdateService extends Service {
                     + "; title=\"" + details.title + "\""
                     + "; notificationWhen=" + notificationWhen);
             notificationManager.notify(eventNotificationTag(notificationKey), EVENT_NOTIFICATION_ID, builder.build());
-            lastNotificationPostMs = System.currentTimeMillis();
+            lastNotificationPostMs = SystemClock.elapsedRealtime();
+        } catch (CancellationException e) {
+            throw e;
         } catch (RuntimeException e) {
             Log.e("MYCALENDAR", "Failed to post reminder notification key=" + notificationKey, e);
         }
     }
 
     private void throttleNotificationPost() {
-        long now = System.currentTimeMillis();
+        if (reminderWorker.isShutdown()) throw new CancellationException();
+        long now = SystemClock.elapsedRealtime();
         long nextAllowedPostMs = lastNotificationPostMs + MIN_NOTIFICATION_POST_INTERVAL_MS;
         if (now >= nextAllowedPostMs) {
             return;
@@ -1476,6 +1475,7 @@ public class AgendaUpdateService extends Service {
             Thread.sleep(nextAllowedPostMs - now);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw new CancellationException();
         }
     }
 
@@ -1558,7 +1558,7 @@ public class AgendaUpdateService extends Service {
                     + "; id=" + SUMMARY_NOTIFICATION_ID
                     + "; reminderCount=" + reminderCount);
             notificationManager.notify(groupKey, SUMMARY_NOTIFICATION_ID, summaryNotification);
-            lastNotificationPostMs = System.currentTimeMillis();
+            lastNotificationPostMs = SystemClock.elapsedRealtime();
         }
         return(summaryNotification);
     }
@@ -1673,144 +1673,30 @@ public class AgendaUpdateService extends Service {
         }
     }
 
-    private List<String> getActiveNotificationKeys(Context context) {
-        List<String> activeNotificationKeys = new ArrayList<>();
-        NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (notificationManager == null) {
-            Log.w("MYCALENDAR", "Cannot query active notifications: NotificationManager is null");
-            return null;
-        }
-
-        try {
-            for (StatusBarNotification activeNotification : notificationManager.getActiveNotifications()) {
-                if (!BuildConfig.APPLICATION_ID.equals(activeNotification.getPackageName())) {
-                    continue;
-                }
-
-                String notificationKey = notificationKeyFromTag(activeNotification.getTag());
-                if (notificationKey != null && !activeNotificationKeys.contains(notificationKey)) {
-                    activeNotificationKeys.add(notificationKey);
-                }
-            }
-        } catch (RuntimeException e) {
-            Log.w("MYCALENDAR", "Cannot query active notifications; falling back to cached notification state", e);
-            return null;
-        }
-
-        return activeNotificationKeys;
+    private static class ActiveReminders {
+        final Map<String, Long> postedAt = new HashMap<>();
+        final Map<String, Long> summaryCreatedAt = new HashMap<>();
+        // Reserve these even before they appear in getActiveNotifications().
+        int otherNotifications = 1 + (PERSISTENT_NOTIFICATION ? 1 : 0);
     }
 
-    private Map<String, Long> getActiveNotificationPostTimes(Context context) {
-        Map<String, Long> activeNotificationPostTimes = new HashMap<>();
-        NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (notificationManager == null) {
-            Log.w("MYCALENDAR", "Cannot query active notification post times: NotificationManager is null");
-            return null;
-        }
-
-        try {
-            for (StatusBarNotification activeNotification : notificationManager.getActiveNotifications()) {
-                if (!BuildConfig.APPLICATION_ID.equals(activeNotification.getPackageName())) {
-                    continue;
-                }
-
-                String notificationKey = notificationKeyFromTag(activeNotification.getTag());
-                if (notificationKey != null) {
-                    activeNotificationPostTimes.put(notificationKey, activeNotification.getPostTime());
-                }
+    private ActiveReminders readActiveReminders(Context context) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        ActiveReminders active = new ActiveReminders();
+        for (StatusBarNotification notification : manager.getActiveNotifications()) {
+            String tag = notification.getTag();
+            String key = notificationKeyFromTag(tag);
+            if (key != null && notification.getId() == EVENT_NOTIFICATION_ID) {
+                active.postedAt.put(key, notification.getPostTime());
+            } else if (tag != null && tag.startsWith(MY_NOTIFICATION_GROUP_ID)
+                    && notification.getId() == SUMMARY_NOTIFICATION_ID) {
+                active.summaryCreatedAt.put(tag, notification.getNotification().extras.getLong(EXTRA_NOTIFICATION_CREATED_AT));
+            } else if ((notification.getNotification().flags & FLAG_AUTOGROUP_SUMMARY) == 0
+                    && !(PERSISTENT_NOTIFICATION && notification.getId() == SERV_NOTIFICATION_ID && tag == null)) {
+                active.otherNotifications++;
             }
-        } catch (RuntimeException e) {
-            Log.w("MYCALENDAR", "Cannot query active notification post times", e);
-            return null;
         }
-
-        return activeNotificationPostTimes;
-    }
-
-    private Map<String, Long> getActiveSummaryCreationTimes(Context context) {
-        Map<String, Long> creationTimes = new HashMap<>();
-        NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (notificationManager == null) {
-            Log.w("MYCALENDAR", "Cannot query active summary notifications: NotificationManager is null");
-            return null;
-        }
-
-        try {
-            for (StatusBarNotification activeNotification : notificationManager.getActiveNotifications()) {
-                if (!BuildConfig.APPLICATION_ID.equals(activeNotification.getPackageName())) {
-                    continue;
-                }
-
-                if (activeNotification.getId() == SUMMARY_NOTIFICATION_ID
-                        && activeNotification.getTag() != null
-                        && activeNotification.getTag().startsWith(MY_NOTIFICATION_GROUP_ID)) {
-                    // Summaries from older releases have no timestamp. Renew them on the first scan.
-                    creationTimes.put(activeNotification.getTag(),
-                            activeNotification.getNotification().extras.getLong(EXTRA_NOTIFICATION_CREATED_AT, 0L));
-                }
-            }
-        } catch (RuntimeException e) {
-            Log.w("MYCALENDAR", "Cannot query active summary notifications; falling back to cached summary state", e);
-            return null;
-        }
-
-        return creationTimes;
-    }
-
-    private void removeStaleTaggedNotifications(Context context, List<String> activeNotificationKeys) {
-        NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (notificationManager == null) {
-            Log.w("MYCALENDAR", "Cannot remove stale tagged notifications: NotificationManager is null");
-            return;
-        }
-
-        try {
-            for (StatusBarNotification activeNotification : notificationManager.getActiveNotifications()) {
-                if (!BuildConfig.APPLICATION_ID.equals(activeNotification.getPackageName())) {
-                    continue;
-                }
-
-                String notificationKey = notificationKeyFromTag(activeNotification.getTag());
-                if (notificationKey != null && !activeNotificationKeys.contains(notificationKey)) {
-                    appendNotificationDiagnostic(context, "removeStaleTaggedNotifications(): canceling stale event notification; notificationKey="
-                            + notificationKey + "; " + describeNotification(activeNotification));
-                    appendNotificationOperation(context, "cancel stale tagged event notification; notificationKey="
-                            + notificationKey + "; tag=" + activeNotification.getTag()
-                            + "; id=" + activeNotification.getId());
-                    notificationManager.cancel(activeNotification.getTag(), activeNotification.getId());
-                }
-            }
-        } catch (RuntimeException e) {
-            Log.w("MYCALENDAR", "Cannot remove stale tagged notifications", e);
-        }
-    }
-
-    private void removeStaleSummaryNotifications(Context context, Map<String, String> activeSummarySignatures) {
-        NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (notificationManager == null) {
-            Log.w("MYCALENDAR", "Cannot remove stale summary notifications: NotificationManager is null");
-            return;
-        }
-
-        try {
-            for (StatusBarNotification activeNotification : notificationManager.getActiveNotifications()) {
-                if (!BuildConfig.APPLICATION_ID.equals(activeNotification.getPackageName())) {
-                    continue;
-                }
-
-                String tag = activeNotification.getTag();
-                if (tag != null && tag.startsWith(MY_NOTIFICATION_GROUP_ID)
-                        && !activeSummarySignatures.containsKey(tag)) {
-                    appendNotificationDiagnostic(context, "removeStaleSummaryNotifications(): canceling stale summary notification; "
-                            + describeNotification(activeNotification));
-                    appendNotificationOperation(context, "cancel stale summary notification; tag="
-                            + tag + "; id=" + activeNotification.getId());
-                    notificationManager.cancel(tag, activeNotification.getId());
-                }
-            }
-        } catch (RuntimeException e) {
-            Log.w("MYCALENDAR", "Cannot remove stale summary notifications", e);
-        }
+        return active;
     }
 
     private String buildSummarySignature(List<NotificationDetails> reminderDetails) {
@@ -1833,50 +1719,52 @@ public class AgendaUpdateService extends Service {
 
 
     public void updateNotifications(Context context) {
-        updateNotifications(context, true);
+        requestScan(false);
     }
 
-    private void updateNotifications(Context context, boolean sendChangedBroadcast) {
-        synchronized(mainSyncObject) {
-            if (updateInProgress) {
-                Log.w("MYCALENDAR", "updateNotifications(): update already in progress; ignoring the additional updateNotifications request");
-                return;
-            }
-            updateInProgress = true;
+    private void requestScan(boolean reload) {
+        synchronized (refreshLock) {
+            if (reminderWorker.isShutdown()) return;
+            reloadRequested |= reload;
+            if (scanQueued) return;
+            scanQueued = true;
+            reminderWorker.execute(this::runScan);
         }
+    }
 
-        boolean changed;
-        try {
-            changed = reconcileNotifications(context);
-        } catch (RuntimeException e) {
-            Log.e("MYCALENDAR", "Cannot finish updating reminder notifications; will retry on the next scan", e);
-            return;
-        } finally {
-            synchronized (mainSyncObject) {
-                updateInProgress = false;
-            }
+    private void runScan() {
+        boolean reload;
+        synchronized (refreshLock) {
+            reload = reloadRequested;
+            reloadRequested = false;
+            scanQueued = false; // At most one follow-up can wait while this scan is running.
         }
-        if (changed && sendChangedBroadcast) {
-            sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
+        try {
+            if (reload) {
+                events = Events.getEvents(appWidgetId);
+                sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
+            }
+            if (reconcileNotifications(this) && !reload) {
+                sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
+            }
+        } catch (CancellationException e) {
+            if (!reminderWorker.isShutdown()) throw e;
+        } catch (RuntimeException e) {
+            Log.e("MYCALENDAR", "Cannot finish updating reminders; will retry on the next scan", e);
         }
     }
 
     private boolean reconcileNotifications(Context context) {
         boolean changed = false;
-        List<String> previousNotifications = currentNotifications;
-        Map<String, NotificationDetails> previousNotificationDetails = currentNotificationDetails;
         Map<String, NotificationDetails> newNotificationDetails = new HashMap<>();
-        List<String> activeNotificationKeys = getActiveNotificationKeys(context);
-        Map<String, Long> activeNotificationPostTimes = getActiveNotificationPostTimes(context);
-        Map<String, Long> activeSummaryCreationTimes = getActiveSummaryCreationTimes(context);
-        List<NotificationDetails> triggeredReminderDetails = new ArrayList<>();
-        Map<String, List<NotificationDetails>> triggeredReminderDetailsByGroup = new HashMap<>();
-        List<PendingReminderNotification> pendingReminderNotifications = new ArrayList<>();
         removeStaleIndividualNotifications(context);
+        ActiveReminders active = readActiveReminders(context);
+        Map<String, Long> activeSummaryCreationTimes = active.summaryCreatedAt;
+        Map<String, List<NotificationDetails>> triggeredReminderDetailsByGroup = new HashMap<>();
+        Set<String> visibleGroups = new HashSet<>();
+        List<PendingReminderNotification> pendingReminderNotifications = new ArrayList<>();
         long updateStartTime = System.currentTimeMillis();
 
-        // Create or update only the notifications whose content actually changed.
-        newNotifications=new ArrayList<>();
         for(EventItem event : events) {
             if (event instanceof ExtendedCalendarEvent) {
                 ExtendedCalendarEvent calendarEvent = (ExtendedCalendarEvent) event;
@@ -1889,19 +1777,17 @@ public class AgendaUpdateService extends Service {
                     String groupKey = reminderNotificationGroupKey(context, calendarEvent.getCalendarId());
                     NotificationDetails details = new NotificationDetails(spanTitle.toString(), spanDate.toString(), calendarEvent.getLocation(), calendarEvent.getStartDate().getTime(), triggerTime, groupKey);
                     String notificationKey = eventNotificationKey(eventId, details.startTime);
-                    NotificationDetails previousDetails = previousNotificationDetails.get(notificationKey);
-                    triggeredReminderDetails.add(details);
+                    NotificationDetails previousDetails = currentNotificationDetails.get(notificationKey);
                     List<NotificationDetails> groupReminderDetails = triggeredReminderDetailsByGroup.get(details.groupKey);
                     if (groupReminderDetails == null) {
                         groupReminderDetails = new ArrayList<>();
                         triggeredReminderDetailsByGroup.put(details.groupKey, groupReminderDetails);
                     }
                     groupReminderDetails.add(details);
-                    boolean isCached = previousNotifications.contains(notificationKey);
-                    boolean isActive = activeNotificationKeys == null || activeNotificationKeys.contains(notificationKey);
-                    Long activeNotificationPostTime = activeNotificationPostTimes == null ? null : activeNotificationPostTimes.get(notificationKey);
+                    boolean isCached = previousDetails != null;
+                    Long activeNotificationPostTime = active.postedAt.get(notificationKey);
+                    boolean isActive = activeNotificationPostTime != null;
                     boolean needsPeriodicRefresh = isActive
-                            && activeNotificationPostTime != null
                             && updateStartTime - activeNotificationPostTime >= REMINDER_NOTIFICATION_REFRESH_INTERVAL_MS;
                     boolean detailsChanged = !details.matches(previousDetails);
                     boolean needsUpdate = !isCached || !isActive || detailsChanged || needsPeriodicRefresh;
@@ -1918,8 +1804,6 @@ public class AgendaUpdateService extends Service {
                     }
                     pendingReminderNotifications.add(new PendingReminderNotification(eventId, notificationKey,
                             details, needsUpdate, needsPeriodicRefresh, updateReason));
-                    newNotifications.add(notificationKey);
-                    newNotificationDetails.put(notificationKey, details);
                 }
             }
         }
@@ -1929,31 +1813,51 @@ public class AgendaUpdateService extends Service {
             public int compare(PendingReminderNotification first, PendingReminderNotification second) {
                 if (first.details.triggerTime < second.details.triggerTime) return 1;
                 if (first.details.triggerTime > second.details.triggerTime) return -1;
-                return first.details.title.compareTo(second.details.title);
+                int byTitle = first.details.title.compareTo(second.details.title);
+                return byTitle != 0 ? byTitle : first.notificationKey.compareTo(second.notificationKey);
             }
         });
 
-        // Android also removes a summary's children when the app cancels it. Cancel first,
-        // then repost every still-triggered child of that group before restoring its summary.
+        // Keep the newest reminders in the shade. Each visible group needs a summary;
+        // the other reminders remain in the agenda and are counted by their group.
+        List<PendingReminderNotification> visible = new ArrayList<>();
+        int slots = MAX_PACKAGE_NOTIFICATIONS - active.otherNotifications;
+        for (PendingReminderNotification reminder : pendingReminderNotifications) {
+            if (newNotificationDetails.containsKey(reminder.notificationKey)) continue;
+            String group = reminder.details.groupKey;
+            int required = visibleGroups.contains(group) ? 1 : 2;
+            if (slots < required) continue;
+            slots -= required;
+            visible.add(reminder);
+            visibleGroups.add(group);
+            newNotificationDetails.put(reminder.notificationKey, reminder.details);
+        }
+
+        // Free slots before posting. Android removes a summary's children when it is canceled.
         NotificationManagerCompat notificationManager = NotificationManagerCompat.from(context);
         Set<String> groupsToRefresh = new HashSet<>();
-        if (activeSummaryCreationTimes != null) {
-            for (Map.Entry<String, Long> summary : activeSummaryCreationTimes.entrySet()) {
-                String groupKey = summary.getKey();
-                long createdAt = summary.getValue();
-                if (triggeredReminderDetailsByGroup.containsKey(groupKey)
-                        && (createdAt > updateStartTime || updateStartTime - createdAt >= REMINDER_NOTIFICATION_REFRESH_INTERVAL_MS)) {
-                    appendNotificationOperation(context, "refresh reminder group before timeout; tag=" + groupKey
-                            + "; summaryCreatedAt=" + createdAt);
-                    notificationManager.cancel(groupKey, SUMMARY_NOTIFICATION_ID);
-                    groupsToRefresh.add(groupKey);
-                }
+        for (Map.Entry<String, Long> summary : activeSummaryCreationTimes.entrySet()) {
+            String group = summary.getKey();
+            long createdAt = summary.getValue();
+            if (!visibleGroups.contains(group) || createdAt > updateStartTime
+                    || updateStartTime - createdAt >= REMINDER_NOTIFICATION_REFRESH_INTERVAL_MS) {
+                appendNotificationOperation(context, "cancel stale reminder summary; tag=" + group);
+                notificationManager.cancel(group, SUMMARY_NOTIFICATION_ID);
+                groupsToRefresh.add(group);
+                changed = true;
+            }
+        }
+        for (String key : active.postedAt.keySet()) {
+            if (!newNotificationDetails.containsKey(key)) {
+                appendNotificationOperation(context, "cancel stale reminder; notificationKey=" + key);
+                notificationManager.cancel(eventNotificationTag(key), EVENT_NOTIFICATION_ID);
+                changed = true;
             }
         }
 
         long notificationOrderBase = System.currentTimeMillis();
-        for (int index = 0; index < pendingReminderNotifications.size(); index++) {
-            PendingReminderNotification pendingNotification = pendingReminderNotifications.get(index);
+        for (int index = 0; index < visible.size(); index++) {
+            PendingReminderNotification pendingNotification = visible.get(index);
             boolean refreshingGroup = groupsToRefresh.contains(pendingNotification.details.groupKey);
             if (pendingNotification.needsUpdate || refreshingGroup) {
                 long notificationWhen = notificationOrderBase - index;
@@ -1966,44 +1870,21 @@ public class AgendaUpdateService extends Service {
             }
         }
 
-        removeStaleTaggedNotifications(context, newNotifications);
-
-        // See if we have any new notifications
-        for(String notificationKey : newNotifications) {
-            if (!previousNotifications.contains(notificationKey)) {
-                changed=true;
-                break;
-            }
-        }
-
-        // Remove all leftover notifications
-        for(String notificationKey : previousNotifications) {
-            if (!newNotifications.contains(notificationKey)) {
-                appendNotificationDiagnostic(context, "updateNotifications(): canceling leftover event notification; notificationKey="
-                        + notificationKey + "; tag=" + eventNotificationTag(notificationKey)
-                        + "; id=" + EVENT_NOTIFICATION_ID);
-                appendNotificationOperation(context, "cancel leftover event notification; notificationKey="
-                        + notificationKey + "; tag=" + eventNotificationTag(notificationKey)
-                        + "; id=" + EVENT_NOTIFICATION_ID);
-                notificationManager.cancel(eventNotificationTag(notificationKey), EVENT_NOTIFICATION_ID);
-                changed=true;
-            }
-        }
-        currentNotifications=new ArrayList<>(newNotifications);
+        boolean hadSummary = currentNotificationDetails.size() > 1;
         currentNotificationDetails = newNotificationDetails;
         Map<String, String> newSummarySignatures = new HashMap<>();
-        for (String groupKey : triggeredReminderDetailsByGroup.keySet()) {
+        for (String groupKey : visibleGroups) {
             List<NotificationDetails> groupReminderDetails = triggeredReminderDetailsByGroup.get(groupKey);
             String newSummarySignature = buildSummarySignature(groupReminderDetails);
             newSummarySignatures.put(groupKey, newSummarySignature);
             String previousSummarySignature = currentSummarySignatures.get(groupKey);
-            boolean missing = activeSummaryCreationTimes != null && !activeSummaryCreationTimes.containsKey(groupKey);
+            boolean missing = !activeSummaryCreationTimes.containsKey(groupKey);
             boolean refreshingGroup = groupsToRefresh.contains(groupKey);
             if (refreshingGroup || missing || !newSummarySignature.equals(previousSummarySignature)) {
                 long summaryCreatedAt = System.currentTimeMillis();
                 if (!refreshingGroup && !missing) {
                     // Retain the original deadline. An unknown age is retried on the next scan.
-                    summaryCreatedAt = activeSummaryCreationTimes == null ? 0L : activeSummaryCreationTimes.get(groupKey);
+                    summaryCreatedAt = activeSummaryCreationTimes.get(groupKey);
                 }
                 createSummaryNotification(context, NOTIFICATION_CHANNEL_ID, groupKey, groupReminderDetails, true,
                         summaryCreatedAt, refreshingGroup && (previousSummarySignature == null
@@ -2011,21 +1892,9 @@ public class AgendaUpdateService extends Service {
                 changed = true;
             }
         }
-        for (String groupKey : currentSummarySignatures.keySet()) {
-            if (!newSummarySignatures.containsKey(groupKey)) {
-                appendNotificationDiagnostic(context, "updateNotifications(): canceling leftover summary notification; tag="
-                        + groupKey + "; id=" + SUMMARY_NOTIFICATION_ID);
-                appendNotificationOperation(context, "cancel leftover summary notification; tag="
-                        + groupKey + "; id=" + SUMMARY_NOTIFICATION_ID);
-                notificationManager.cancel(groupKey, SUMMARY_NOTIFICATION_ID);
-                changed = true;
-            }
-        }
-        removeStaleSummaryNotifications(context, newSummarySignatures);
         currentSummarySignatures = newSummarySignatures;
         if (!AgendaUpdateService.PERSISTENT_NOTIFICATION /*|| !AgendaUpdateService.PERSISTENT_NOTIFICATION_IS_SUMMARY*/) {
-            boolean hadSummary = previousNotifications.size()>1;
-            boolean needsSummary = currentNotifications.size()>1;
+            boolean needsSummary = currentNotificationDetails.size()>1;
             if (hadSummary != needsSummary) {
                 if (needsSummary) {
                     createSummaryNotification(context,NOTIFICATION_CHANNEL_ID);
@@ -2036,6 +1905,9 @@ public class AgendaUpdateService extends Service {
             }
         }
 
+        int triggeredCount = pendingReminderNotifications.size();
+        changed |= triggeredCount != lastTriggeredCount;
+        lastTriggeredCount = triggeredCount;
         return changed;
     }
 
@@ -2047,28 +1919,20 @@ public class AgendaUpdateService extends Service {
         return(cnt);
     }
 
-    public void refreshOneEvent(int appWidgetId,long ids) {
-        events=ExtendedCalendars.refreshOneEvent(appWidgetId,ids,events);
+    private void refreshChangedReminder(long id) {
+        synchronized (refreshLock) {
+            if (reminderWorker.isShutdown()) return;
+            reminderWorker.execute(() -> {
+                removeNotification(this, id);
+                events = ExtendedCalendars.refreshOneEvent(appWidgetId, id, events);
+                sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
+                requestScan(false);
+            });
+        }
     }
 
     public void refreshList(Context context) {
-        synchronized(mainSyncObject) {
-            if (updateInProgress) {
-                Log.w("MYCALENDAR", "refreshList(): update already in progress; ignoring the additional refreshList request");
-                return;
-            }
-            updateInProgress = true;
-        }
-        Log.w("MYCALENDAR","about to get events");
-        events = Events.getEvents(appWidgetId);
-        Log.w("MYCALENDAR","got events: "+events.size()+"; triggered="+numTriggeredEvents());
-
-        synchronized(mainSyncObject) {
-            updateInProgress = false;
-        }
-
-        sendBroadcastMessage(EVENTS_UPDATED_BROADCAST);
-        updateNotifications(context, false);
+        requestScan(true);
     }
 
     public synchronized void updateTaskObservers() {
@@ -2144,6 +2008,9 @@ public class AgendaUpdateService extends Service {
     public void onDestroy() {
         Log.v("MYCALENDAR", "in destroy of SERVICE!!!");
         serviceRunning = false;
+        synchronized (refreshLock) {
+            reminderWorker.shutdownNow();
+        }
         if (notificationTimer != null) {
             notificationTimer.cancel();
             notificationTimer = null;

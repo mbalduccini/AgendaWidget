@@ -138,8 +138,8 @@
     <string name="visit_url">Visit URL</string>
     <string name="directions">Directions</string>
     <string name="reminders_category">Reminders</string>
-    <string name="start_on_boot">Start app after restart</string>
-    <string name="start_on_boot_desc">Start the reminder service after you restart and unlock your device.</string>
+    <string name="start_on_boot">Start app on boot</string>
+    <string name="start_on_boot_desc">Start reminders when you first unlock your device after turning it on or restarting it.</string>
     <string name="confirm_swipe_dismiss_prop">Confirm swipe dismiss</string>
     <string name="confirm_swipe_dismiss_desc">Ask before dismissing a reminder when its notification is swiped away.</string>
     <string name="separate_reminders_by_calendar_prop">Separate reminders by calendar</string>

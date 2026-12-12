@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <settings>
     <!-- General Settings -->
+    <Bool name="startOnBoot"
+          tab="GENERAL"
+          category="@string/reminders_category"
+          title="@string/start_on_boot"
+          description="@string/start_on_boot_desc"
+          defaultValue="false"/>
     <Bool name="debug"
           tab="GENERAL"
           category="@string/appearance_category"

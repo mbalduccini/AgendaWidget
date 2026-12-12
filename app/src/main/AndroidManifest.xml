@@ -59,15 +59,13 @@
             <intent-filter>
                 <action android:name="gr.ictpro.jsalatas.agendawidget.action.UPDATE"/>
                 <action android:name="gr.ictpro.jsalatas.agendawidget.ui.AgendaUpdateService"/>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="gr.ictpro.jsalatas.agendawidget.action.UPDATE"/>
             </intent-filter>
         </service>
 
-        <!-- https://stackoverflow.com/questions/6391902/how-do-i-start-my-app-when-the-phone-starts-on-android -->
         <receiver
             android:name=".ui.AgendaUpdateService$StartMyServiceAtBootReceiver"
-            android:label="StartMyServiceAtBootReceiver">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>

@@ -12,7 +12,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
-import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -595,8 +594,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean hasCalendarPermissions() {
-        return checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
-                && checkSelfPermission(Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED;
+        return AgendaUpdateService.hasCalendarPermissions(this);
     }
 
     private boolean requestCalendarPermissionsIfNeeded() {

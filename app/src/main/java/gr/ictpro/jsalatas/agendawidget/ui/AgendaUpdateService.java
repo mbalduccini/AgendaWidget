@@ -1,5 +1,6 @@
 package gr.ictpro.jsalatas.agendawidget.ui;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.KeyguardManager;
@@ -627,17 +628,18 @@ public class AgendaUpdateService extends Service {
                 }
             };
 
-    public static class StartMyServiceAtBootReceiver extends BroadcastReceiver {
+    static boolean hasCalendarPermissions(Context context) {
+        return context.checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
+                && context.checkSelfPermission(Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED;
+    }
 
+    public static class StartMyServiceAtBootReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
-//                    Intent serviceIntent = new Intent(context, MyService.class);
-//                    context.startService(serviceIntent);
-                // TODO restore start-at-boot functionality
-                Log.v("MYCALENDAR", "received BOOT_COMPLETED event");
-                Log.v("MYCALENDAR", "===BAD!!! MUST FIGURE OUT HOW TO CALL updateTaskObservers()!!!!!!!!!!!!!!!!");
-                //updateTaskObservers();
+            if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())
+                    && Settings.getBoolPref(context, Settings.START_ON_BOOT, appWidgetId)
+                    && hasCalendarPermissions(context)) {
+                context.startForegroundService(new Intent(context, AgendaUpdateService.class));
             }
         }
     }

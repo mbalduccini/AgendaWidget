@@ -22,6 +22,7 @@ import java.util.*;
 @Root(name = "settings")
 public class Settings {
     private static final String PREFS_NAME = "gr.ictpro.jsalatas.agendawidget.ui.AgendaWidget";
+    public static final String START_ON_BOOT = "startOnBoot";
     private static List<Setting> settingsList;
 
     @ElementListUnion({
@@ -70,7 +71,7 @@ public class Settings {
     public void saveSettingsValues() {
         SharedPreferences.Editor prefs = context.getSharedPreferences(PREFS_NAME, 0).edit();
         for (Setting setting : settings) {
-            prefs.putString(setting.getName() + "_" + widgetId, setting.getStringValue());
+            prefs.putString(preferenceKey(setting.getName(), widgetId), setting.getStringValue());
         }
         prefs.apply();
         AgendaWidget.updateTaskObservers();
@@ -101,6 +102,7 @@ public class Settings {
 
     public static void deletePrefs(Context context, int appWidgetId) {
         SharedPreferences.Editor prefs = context.getSharedPreferences(PREFS_NAME, 0).edit();
+        // Removing a widget only removes its widget-specific keys.
         for (Setting setting : settingsList) {
             prefs.remove(setting.getName() + "_" + appWidgetId);
         }
@@ -129,18 +131,21 @@ public class Settings {
 
     public static String getStringPref(Context context, String name, int appWidgetId) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, 0);
-        return prefs.getString(name + "_" + appWidgetId, getDefaultPref(name));
+        return prefs.getString(preferenceKey(name, appWidgetId), getDefaultPref(name));
+    }
+
+    private static String preferenceKey(String name, int appWidgetId) {
+        return START_ON_BOOT.equals(name) ? name : name + "_" + appWidgetId;
     }
 
     public static void setPref(Context context, String name, int appWidgetId, String value) {
         SharedPreferences.Editor prefs = context.getSharedPreferences(PREFS_NAME, 0).edit();
-        prefs.putString(name + "_" + appWidgetId, value);
+        prefs.putString(preferenceKey(name, appWidgetId), value);
         prefs.apply();
     }
 
     public static Boolean getBoolPref(Context context, String name, int appWidgetId) {
-        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, 0);
-        return Boolean.parseBoolean(prefs.getString(name + "_" + appWidgetId, getDefaultPref(name)));
+        return Boolean.parseBoolean(getStringPref(context, name, appWidgetId));
     }
 
     private static String getDefaultPref(String name) {

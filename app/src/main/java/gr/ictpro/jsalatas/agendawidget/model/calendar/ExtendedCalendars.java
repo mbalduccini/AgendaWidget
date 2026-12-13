@@ -14,15 +14,10 @@ import android.util.Log;
 import android.widget.TextView;
 
 import org.dmfs.jems2.function.SingleFunction;
-import org.dmfs.rfc5545.DateTime;
 import org.dmfs.rfc5545.Duration;
-import org.dmfs.rfc5545.recur.InvalidRecurrenceRuleException;
-import org.dmfs.rfc5545.recur.RecurrenceRule;
-import org.dmfs.rfc5545.recur.RecurrenceRuleIterator;
 
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -31,8 +26,10 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 
 import gr.ictpro.jsalatas.agendawidget.R;
@@ -867,11 +864,10 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
         boolean allDay;
         String duration;
         String exdate;
+        String exrule;
         String rrule;
         String originalId;
-        long originalInstanceTime;
         String calendarTimezone;
-        int deleted;
         int hasAlarm;
         int calendarId;
     }
@@ -1122,155 +1118,44 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
         return(reminders);
     }
 
-    Date getFirstActiveInstanceViaLibrary(Date startDate,String rrule,ExtendedCalendarEvent.Reminder r) {
-        /*
-         * I was unable to import lib-recur (https://github.com/dmfs/lib-recur) as a module.
-         * So I did the following:
-         *  1. I added it as a git module with "git submodule add <github repo URL>"
-         *  2. I also added this one: https://github.com/dmfs/rfc5545-datetime
-         *     and BRANCH "jems1" of https://github.com/dmfs/jems.git to folder jems
-         *     and the default branch of https://github.com/dmfs/jems.git to folder jems2
-         *  3. On command line, I ran:
-         *     cd app/src/main/java
-         *     mkdir -p org/dmfs/rfc5545
-         *     cd org/dmfs/rfc5545
-         *     ln -s ../../../../../../../rfc5545-datetime/src/main/java/org/dmfs/rfc5545/* .
-         *     ln -s ../../../../../../../lib-recur/src/main/java/org/dmfs/rfc5545/* .
-         *     cd ..
-         *     ln -s ../../../../../../jems/src/main/java/org/dmfs/* .
-         *     UNNECESSARY >>> ln -s ../../../../../../jems2/src/main/java/org/dmfs/jems2/ .
-         */
-        try {
-            //Log.w("MYCALENDAR","refDate calc; rrule="+rrule);
-            RecurrenceRule rule = new RecurrenceRule(rrule);
-            //DateTime start = new DateTime(2022, 5 /* 0-based month numbers! */, 19, 20, 0, 0);
-            DateTime start=new DateTime(dateToMillis(startDate));
-            //Log.w("MYCALENDAR","refDate calc; start TS="+dateToMillis(startDate));
-
-            // NOTE: it is ok if the date provided is not one of the instances
-            //       of the recurrence rule. The iterator will return the first
-            //       instance ON or AFTER the date provided.
-            //       Notice that you need to be careful that the current date/time
-            //       is what you intend. For instance, using now() may cause today's
-            //       instance to be skipped because of the time difference of UTC.
-            //       Using nowAndHere() works well, as does specifying the date/time
-            //       as individual year, month, etc.
-            //       The iterator also has a fastForward() method that may be useful.
-            RecurrenceRuleIterator it = rule.iterator(start);
-
-            if (r.absoluteTS!=-1L) {
-                DateTime ff = new DateTime(((long) r.ack) * 1000L);
-                it.fastForward(ff);
-                //Log.w("MYCALENDAR","refDate calc; ff to TS="+((long)r.ack)*1000L);
-            }
-
-            long bestBeginVal = -1L; // best value found so far -- for absolute reminders
-            while (it.hasNext()) {
-                long secondsTS;
-                DateTime dt=it.nextDateTime();
-                secondsTS=dt.getTimestamp()/1000L;
-                //Log.w("MYCALENDAR","refDate calc; considering TS (sec)="+secondsTS);
-
-                if (r.absoluteTS!=-1L && (secondsTS <= r.ack || (r.ack==-1 && secondsTS <= r.absoluteTS))) {
-                    // ASSUMPTION: r.absoluteTS < r.ack
-                    // ASSUMPTION: the records returned by it.hasNext() are monotonically increasing w.r.t. time stamp
-                    // see getFirstActiveInstance() for a discussion on how absolute reminders are handled
-                    bestBeginVal=secondsTS;
-                }
-                else if (r.absoluteTS==-1L && secondsTS - r.minutes*60 > r.ack)
-                    return(secondsToDate(secondsTS));
-            }
-
-            if (bestBeginVal!=-1L)
-                return(secondsToDate(bestBeginVal));
-        }
-        catch (InvalidRecurrenceRuleException x) {
-            //Log.w("MYCALENDAR","Invalid recurrence rule!!");
-        }
-        return(null);
-    }
-
-    // Get first active instance using Android
-    // https://developer.android.com/guide/topics/providers/calendar-provider#java
-    // Section: Query the instances table
-    Date getFirstActiveInstanceAndroid(long id, Date startDate, ExtendedCalendarEvent.Reminder r) {
-        final String DEBUG_TAG = "MYCALENDAR";
-        final String[] INSTANCE_PROJECTION = new String[] {
-                CalendarContract.Instances.BEGIN,
-        };
-
-// The indices for the projection array above.
-        final int PROJECTION_BEGIN_INDEX = 0;
-
-// Specify the date range you want to search for recurring
-// event instances
-        // Use Long.MIN_VALUE for -inf
-        long startMillis;
-        if (r.absoluteTS==-1L)
-            startMillis = max(Long.MIN_VALUE,((long)r.ack)*1000L); // relative reminder
-        else
-            startMillis = Long.MIN_VALUE; // for absolute reminders, we need to find the occurrence BEFORE r.ack, so there is no cheap way to set startMillis
-        long endMillis = Long.MAX_VALUE; // end date
-
-        Cursor cur;
-        ContentResolver cr = AgendaWidgetApplication.getContext().getContentResolver();
-
-// The ID of the recurring event whose instances you are searching
-// for in the Instances table
-        String selection = CalendarContract.Instances.EVENT_ID + " = ?";
-        String[] selectionArgs = new String[] {""+id};
-
-// Construct the query with the desired date range.
+    private Date getFirstActiveInstanceAndroid(long id, ExtendedCalendarEvent.Reminder reminder) {
+        boolean snoozed = reminder.absoluteTS != -1L;
+        long cutoff = reminder.ack == -1L ? reminder.absoluteTS : reminder.ack;
         Uri.Builder builder = CalendarContract.Instances.CONTENT_URI.buildUpon();
-        ContentUris.appendId(builder, startMillis);
-        ContentUris.appendId(builder, endMillis);
+        ContentUris.appendId(builder, snoozed ? Long.MIN_VALUE : reminder.ack * 1000L);
+        ContentUris.appendId(builder, Long.MAX_VALUE);
 
-// Submit the query
-        cur =  cr.query(builder.build(),
-                INSTANCE_PROJECTION,
-                selection,
-                selectionArgs,
-                null);
-
-        long bestBeginVal = -1L; // best value found so far -- for absolute reminders
-        while (cur.moveToNext()) {
-            //long eventID = 0;
-            long beginVal = 0;
-
-            // Get the field values
-            //eventID = cur.getLong(PROJECTION_ID_INDEX);
-            beginVal = cur.getLong(PROJECTION_BEGIN_INDEX);
-
-            if (r.absoluteTS!=-1L && ((beginVal/1000L) <= r.ack || (r.ack==-1 && (beginVal/1000L) <= r.absoluteTS))) {
-                // ASSUMPTION: r.absoluteTS < r.ack
-                // ASSUMPTION: the records returned by cur.moveToNext() are monotonically increasing w.r.t. time stamp
-                // If this is an absolute reminder, then the active instance is the latest one before the user acknowledged the reminder
-                // If the user never acknowledged the reminder (I doubt it's ever the case with absolute reminders!),
-                // then the active instance is the latest one before the absolute reminder's time
-                bestBeginVal=beginVal;
+        ContentResolver cr = AgendaWidgetApplication.getContext().getContentResolver();
+        try (Cursor cur = cr.query(builder.build(),
+                new String[]{CalendarContract.Instances.BEGIN},
+                CalendarContract.Instances.EVENT_ID + " = ?",
+                new String[]{Long.toString(id)}, CalendarContract.Instances.BEGIN + " ASC")) {
+            Date latest = null;
+            while (cur != null && cur.moveToNext()) {
+                long begin = cur.getLong(0);
+                if (snoozed) {
+                    if (begin / 1000L > cutoff) break;
+                    latest = new Date(begin);
+                } else if (begin / 1000L - reminder.minutes * 60L > reminder.ack) {
+                    return new Date(begin);
+                }
             }
-            else if (r.absoluteTS==-1L && (beginVal/1000L) - r.minutes*60 > r.ack) {
-                return(millisToDate(beginVal));
-            }
+            return latest;
         }
-
-        if (bestBeginVal!=-1L)
-            return(millisToDate(bestBeginVal));
-
-        return(null);
     }
 
-    Date getFirstActiveInstance(long id, Date startDate, String rrule, ExtendedCalendarEvent.Reminder r, String title) {
-        Date refStartDate=getFirstActiveInstanceAndroid(id,startDate,r);
-        if (refStartDate==null) {
-            // TODO: find if this one a one-time problem. Note that the extra computation does not seem to affect the refresh time
-            // In some very rare cases (an Outlook entry), Android returned null when there should have been instance.
-            // To be safe, we fall back to using the library.
-            Log.v("MYCALENDAR", "Android computed a null recurrence. Falling back to using the library");
-            refStartDate=getFirstActiveInstanceViaLibrary(startDate,rrule,r);
+    private Date getFirstActiveInstance(EventRecord record, TimeZone zone, Set<Long> overriddenStarts,
+                                        ExtendedCalendarEvent.Reminder reminder) {
+        Date instance = getFirstActiveInstanceAndroid(record.id, reminder);
+        if (instance == null && (record.exrule == null || record.exrule.isEmpty())) {
+            // Some providers omit valid instances. Apply the same exclusions when
+            // reconstructing the recurrence, including separately stored exceptions.
+            instance = ReminderRecurrence.firstActive(record.startMillis, record.rrule, zone,
+                    record.exdate, overriddenStarts, reminder);
+            Log.v("MYCALENDAR", "Recurrence fallback for event " + record.id
+                    + (instance == null ? " found no active occurrence" : " found an active occurrence"));
         }
-        Log.v("MYCALENDAR", "got refDate="+refStartDate+"; startDate TS="+startDate.getTime() + "; ack (min)=" +r.ack+ " for "+title);
-        return(refStartDate);
+        return instance;
     }
 
     boolean isForcedDisplayEvent(String title) {
@@ -1340,7 +1225,10 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
 
         if (restrict_to_id!=-1L) {
             if (!sb.toString().isEmpty()) sb.append(" AND ");
-            sb.append(CalendarContract.Events._ID).append(" = ").append(restrict_to_id);
+            // Single-event refreshes need the exception rows too, even if cancelled.
+            sb.append("(").append(CalendarContract.Events._ID).append(" = ").append(restrict_to_id)
+                    .append(" OR ").append(CalendarContract.Events.ORIGINAL_ID).append(" = ").append(restrict_to_id)
+                    .append(")");
         }
 
         ContentResolver cr = AgendaWidgetApplication.getContext().getContentResolver();
@@ -1365,6 +1253,8 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
                 CalendarContract.Events.DELETED,
                 CalendarContract.Events.HAS_ALARM, // [MB]
                 CalendarContract.Events.CALENDAR_ID,
+                CalendarContract.Events.STATUS,
+                CalendarContract.Events.EXRULE,
         };
 
         long id;
@@ -1379,7 +1269,6 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
         boolean allDay;
         String rrule;
         String originalId;
-        long originalInstanceTime;
         String calendarTimezone;
         int hasAlarm;
         int calendarId;
@@ -1400,8 +1289,16 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
         Cursor cur = cr.query(builder.build(), PROJECTION, selection, null, null);
         List<EventRecord> eventRecords = new ArrayList<>();
         List<Long> eventIds = new ArrayList<>();
+        Map<Long, Set<Long>> overrides = new HashMap<>();
         if (cur != null) {
             while (cur.moveToNext()) {
+                // A moved occurrence replaces its original slot. A cancelled one
+                // suppresses that slot even if the series has no EXDATE.
+                if (!cur.isNull(13) && !cur.isNull(14)) {
+                    overrides.computeIfAbsent(cur.getLong(13), key -> new HashSet<>()).add(cur.getLong(14));
+                }
+                if (cur.getInt(16) != 0 || cur.getInt(19) == CalendarContract.Events.STATUS_CANCELED ||
+                        (restrict_to_id != -1L && cur.getLong(0) != restrict_to_id)) continue;
                 EventRecord record = new EventRecord();
                 record.id = cur.getLong(0);
                 record.color = cur.getInt(1);
@@ -1417,11 +1314,10 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
                 record.exdate = cur.getString(11);
                 record.rrule = cur.getString(12);
                 record.originalId = cur.getString(13);
-                record.originalInstanceTime = cur.getLong(14);
                 record.calendarTimezone = cur.getString(15);
-                record.deleted = cur.getInt(16);
                 record.hasAlarm = cur.getInt(17);
                 record.calendarId = cur.getInt(18);
+                record.exrule = cur.getString(20);
                 eventRecords.add(record);
                 eventIds.add(record.id);
             }
@@ -1490,18 +1386,14 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
             }
             rrule = record.rrule;
             originalId = record.originalId;
-            originalInstanceTime = record.originalInstanceTime;
             calendarTimezone = record.calendarTimezone;
             hasAlarm = record.hasAlarm;
 
-            String eventTZ;
-            if (eventTimezone!=null)
-                eventTZ=eventTimezone;
-            else if (calendarTimezone!=null)
-                eventTZ=calendarTimezone;
-            else
-                eventTZ=TimeZone.getDefault().getID();
-            // TODO: I think I should add the timezone to the event
+            String zoneId = eventTimezone != null ? eventTimezone : calendarTimezone;
+            TimeZone zone = allDay ? TimeZone.getTimeZone("UTC") :
+                    (zoneId == null ? TimeZone.getDefault() : TimeZone.getTimeZone(zoneId));
+            Set<Long> overriddenStarts = overrides.getOrDefault(id, Collections.emptySet());
+            long durationMillis = endDate.getTime() - startDate.getTime();
 
             // TODO: see if we need to use this piece of code
             /* [MB] in some cases, existing notifications are not cleared if the reminders disappear from the server */
@@ -1537,9 +1429,9 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
                     Date refStartDate;
                     Date refEndDate;
                     if (rrule!=null) {
-                        refStartDate=getFirstActiveInstance(id,startDate,rrule,r,title);
+                        refStartDate=getFirstActiveInstance(record, zone, overriddenStarts, r);
                         if (refStartDate==null) continue;
-                        refEndDate=secondsToDate(dateToSeconds(refStartDate)+(dateToSeconds(endDate)-dateToSeconds(startDate)));
+                        refEndDate=new Date(refStartDate.getTime() + durationMillis);
                     }
                     else {
                         refStartDate = startDate;
@@ -1560,15 +1452,13 @@ class ExtendedCalendarFetchAdapter implements CalendarFetchAdapter {
                     }
                 } else if (r.absoluteTS > r.ack &&
                            (min_notifTS == -1L || r.absoluteTS * 1000L < min_notifTS)) {
-                    min_notifTS = r.absoluteTS * 1000L;
                     if (rrule!=null) {
-                        Date refStartDate=getFirstActiveInstance(id,startDate,rrule,r,title);
-                        if (refStartDate!=null) {
-                            // if we can find a start date for a valid recurrence, let's use that
-                            startDate=refStartDate;
-                            endDate = secondsToDate(dateToSeconds(refStartDate) + (dateToSeconds(endDate) - dateToSeconds(startDate)));
-                        }
+                        Date refStartDate=getFirstActiveInstance(record, zone, overriddenStarts, r);
+                        if (refStartDate==null) continue;
+                        startDate=refStartDate;
+                        endDate = new Date(refStartDate.getTime() + durationMillis);
                     }
+                    min_notifTS = r.absoluteTS * 1000L;
                     Log.v("MYCALENDAR", "in Context.scheduleNextEventReminder(" + title + "; id=" + id + "): found currently-best notif TS=" + min_notifTS + " via absolute reminder");
                 }
             }
